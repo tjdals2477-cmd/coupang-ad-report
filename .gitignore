@@ -11,3 +11,6 @@
 __pycache__/
 *.pyc
 .venv/
+
+# 자동 분석기 로컬 샘플
+samples/

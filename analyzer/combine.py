@@ -1,0 +1,47 @@
+"""여러 파일: 같은 양식이면 '기간' 열을 붙여 쌓는다."""
+from __future__ import annotations
+
+import re
+
+import pandas as pd
+
+from .loader import Sheet
+
+PERIOD_COL = "기간"
+
+
+def same_layout(a: pd.DataFrame, b: pd.DataFrame, thr: float = 0.9) -> bool:
+    ca, cb = set(a.columns), set(b.columns)
+    return len(ca & cb) / max(len(ca | cb), 1) >= thr
+
+
+def period_label(file: str) -> str:
+    name = re.sub(r"\.(xlsx|xlsm|xls|csv|tsv|txt)$", "", file, flags=re.I)
+    return name.replace("인사이트", "").strip() or name
+
+
+def group_sheets(sheets: list[Sheet]) -> list[list[Sheet]]:
+    """같은 양식끼리 묶는다. 묶음마다 하나의 분석 데이터가 된다."""
+    groups: list[list[Sheet]] = []
+    for s in sheets:
+        for g in groups:
+            if same_layout(g[0].df, s.df):
+                g.append(s)
+                break
+        else:
+            groups.append([s])
+    return groups
+
+
+def stack(group: list[Sheet], labels: list[str] | None = None) -> tuple[pd.DataFrame, str | None]:
+    """한 묶음을 쌓는다. 시트가 2개 이상이면 '기간' 열을 붙여 반환."""
+    if len(group) == 1:
+        return group[0].df.copy(), None
+    labels = labels or [period_label(s.file) for s in group]
+    parts = []
+    for s, lab in zip(group, labels):
+        d = s.df.copy()
+        d.insert(0, PERIOD_COL, lab)
+        parts.append(d)
+    df = pd.concat(parts, ignore_index=True)
+    return df, PERIOD_COL

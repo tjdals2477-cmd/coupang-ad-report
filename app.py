@@ -2,6 +2,7 @@
 
 실행:  streamlit run app.py
 페이지: views/ad_report.py(광고 보고서) · views/monthly_report.py(월간 성과 보고서)
+      · views/auto_analyzer.py(자동 데이터 분석기, 엔진은 analyzer/)
 """
 import streamlit as st
 
@@ -21,4 +22,5 @@ require_login()
 st.navigation([
     st.Page("views/ad_report.py", title="광고 보고서", icon="📊", default=True),
     st.Page("views/monthly_report.py", title="월간 성과 보고서", icon="📈"),
+    st.Page("views/auto_analyzer.py", title="자동 데이터 분석기", icon="🔎"),
 ]).run()
