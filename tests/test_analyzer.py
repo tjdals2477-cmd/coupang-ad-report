@@ -127,3 +127,18 @@ def test_sales_ads_link():
         assert abs(x["광고 클릭 증감"] + x["자연 조회 증감"] - x["조회 증감"]) < 1e-6
     b = export_pdf.build([r], {}, dict(format=s.format_label, files=MONTHLY, rows=len(day), filter=""))
     assert b[:5] == b"%PDF-"
+    # 엑셀: 상품 시트마다 쿠팡 검색용 ID가 글자(쉼표 없음)로 들어간다
+    import io
+    import openpyxl
+    from analyzer import export_excel
+    r1 = recipes.run("R1", day, s)
+    x = export_excel.build([r1, r], day, {}, dict(format=s.format_label, files=MONTHLY, rows=len(day), filter=""))
+    wb = openpyxl.load_workbook(io.BytesIO(x))
+    for name in ("TOP5_매출", "품목별_진단", "분석데이터"):
+        ws = wb[name]
+        hdr = [c.value for c in ws[1]]
+        assert "등록상품ID" in hdr, name
+        v = ws.cell(2, hdr.index("등록상품ID") + 1).value
+        assert isinstance(v, str) and "," not in v.split(", ")[0] and v[:1].isdigit(), (name, v)
+    hdr = [c.value for c in wb["품목별_진단"][1]]
+    assert "쿠팡 검색 ID" not in hdr and wb["품목별_진단"].cell(2, hdr.index("주요 옵션ID") + 1).value == "89982812285"

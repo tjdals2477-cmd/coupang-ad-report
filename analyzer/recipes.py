@@ -31,6 +31,10 @@ class Result:
     caution: str = ""
     sheets: dict[str, pd.DataFrame] = field(default_factory=dict)
     ok: bool = True
+    ids: dict = field(default_factory=dict)    # 상품명 → 등록상품ID·주요 옵션 (엑셀 ID 칸용)
+    oids: dict = field(default_factory=dict)   # (상품명, 옵션명) → 옵션ID
+    group: str = ""
+    item: str = ""
     diag: pd.DataFrame | None = None   # 품목별 진단표 (상품 · 판정 · 매출 변화 · 핵심 근거 · 함께 볼 숫자 · 할 일)
 
 
@@ -755,9 +759,18 @@ def run(key: str, df: pd.DataFrame, s: Schema, kind: str | None = None, n: int |
     if key == "R7":
         kw["linked"] = linked
     try:
-        return meta["fn"](df, s, **kw)
+        r = meta["fn"](df, s, **kw)
     except Exception as e:  # 계산 실패는 화면에 이유만
         return _fail(key, meta["label"], f"계산 중 오류: {e}")
+    if r.ok and s.group:
+        try:
+            r.ids, r.group, r.item = id_map(df, s), s.group, s.item or ""
+            oc = _idcol(df, ("옵션id",))
+            if oc and s.item:
+                r.oids = df.dropna(subset=[oc]).groupby([s.group, s.item])[oc].first().map(_idstr).to_dict()
+        except Exception:  # ID는 부가 정보: 실패해도 결과는 그대로
+            pass
+    return r
 
 
 def suggest(df: pd.DataFrame, s: Schema, linked=None) -> list[dict]:

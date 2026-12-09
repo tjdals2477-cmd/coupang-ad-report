@@ -26,7 +26,41 @@ def _sheet_name(name: str, used: set[str]) -> str:
     return n
 
 
+ID_COL = re.compile(r"ID")
+
+
+def _id_text(v):
+    """ID는 글자로: 쉼표·지수 표기 없이 쿠팡 검색창에 그대로 붙여 넣을 수 있게."""
+    if v is None or (isinstance(v, float) and pd.isna(v)):
+        return None
+    try:
+        return str(int(float(v)))
+    except (TypeError, ValueError):
+        return str(v)
+
+
+def with_ids(df: pd.DataFrame, res) -> tuple[pd.DataFrame, int]:
+    """상품(또는 옵션) 열 바로 뒤에 쿠팡 검색용 ID 칸을 끼워 넣는다. (끼운 칸 수 반환)"""
+    ids = getattr(res, "ids", None) or {}
+    key = next((c for c in (getattr(res, "group", ""), "상품") if c and c in df.columns), None)
+    if not ids or key is None:
+        return df, 0
+    d = df.drop(columns=["쿠팡 검색 ID"], errors="ignore").copy()
+    item, oids = getattr(res, "item", ""), getattr(res, "oids", None) or {}
+    if item and item in d.columns and oids:  # 옵션 단위 시트: 그 옵션의 ID
+        pos = d.columns.get_loc(item) + 1
+        d.insert(pos, "옵션ID", [oids.get((g, o)) for g, o in zip(d[key], d[item])])
+        d.insert(pos + 1, "등록상품ID", [ids.get(g, {}).get("pid") for g in d[key]])
+        return d, 2
+    pos = d.columns.get_loc(key) + 1
+    d.insert(pos, "등록상품ID", [ids.get(g, {}).get("pid") for g in d[key]])
+    d.insert(pos + 1, "주요 옵션ID", [ids.get(g, {}).get("oid") for g in d[key]])
+    d.insert(pos + 2, "주요 옵션명", [(ids.get(g, {}).get("oname") or "").split(",", 1)[-1].strip() or None for g in d[key]])
+    return d, 3
+
+
 def _write(ws, df: pd.DataFrame, r0: int = 1) -> int:
+    is_id = [bool(ID_COL.search(str(c))) and "증감" not in str(c) for c in df.columns]
     for j, c in enumerate(df.columns, 1):
         cell = ws.cell(r0, j, str(c))
         cell.fill, cell.font, cell.border = HDR, Font(bold=True, color="FFFFFF"), BORDER
@@ -38,6 +72,10 @@ def _write(ws, df: pd.DataFrame, r0: int = 1) -> int:
                 v = None
             if hasattr(v, "item"):
                 v = v.item()
+            if is_id[j - 1]:
+                cell = ws.cell(i, j, _id_text(v))
+                cell.border, cell.number_format = BORDER, "@"
+                continue
             cell = ws.cell(i, j, v)
             cell.border = BORDER
             if isinstance(v, float) and PCT_HINT.search(str(df.columns[j - 1])) and abs(v) <= 1.5:
@@ -79,12 +117,13 @@ def build(results, data: pd.DataFrame, interp: dict, meta: dict) -> bytes:
     for res in results:
         for name, df in res.sheets.items():
             w = wb.create_sheet(_sheet_name(name, used))
-            _write(w, df.reset_index(drop=True))
+            df, added = with_ids(df.reset_index(drop=True), res)
+            _write(w, df)
             w.freeze_panes = "B2"
             if res.key == "R1" and name.startswith("TOP"):
                 ch = BarChart()
                 ch.type, ch.title, ch.legend = "bar", res.title, None
-                vcol = 3
+                vcol = 3 + added
                 ch.add_data(Reference(w, min_col=vcol, min_row=1, max_row=len(df) + 1), titles_from_data=True)
                 ch.set_categories(Reference(w, min_col=2, min_row=2, max_row=len(df) + 1))
                 ch.x_axis.scaling.orientation = "maxMin"
