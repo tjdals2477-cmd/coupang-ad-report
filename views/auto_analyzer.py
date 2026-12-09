@@ -11,7 +11,7 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
-from analyzer import ai, combine, export_excel, formats, loader, profiler, recipes
+from analyzer import ai, combine, export_excel, export_pdf, formats, loader, profiler, recipes
 
 APP_VERSION = "0.1.0"
 st.markdown("""<style>
@@ -253,11 +253,24 @@ if results:
 
     # ---------- 4. 내보내기 ----------
     st.header("4. 내보내기")
-    xls = export_excel.build(results, df, st.session_state.aa_interp,
-                             dict(format=schema.format_label, files=[s.file for s in group], rows=len(df),
-                                  filter=filter_desc))
-    st.download_button("엑셀 다운로드", xls, file_name="자동분석_결과.xlsx",
-                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    meta = dict(format=schema.format_label, files=[s.file for s in group], rows=len(df), filter=filter_desc)
+    d1, d2 = st.columns(2)
+    with d1:
+        xls = export_excel.build(results, df, st.session_state.aa_interp, meta)
+        st.download_button("📗 엑셀 다운로드", xls, file_name="자동분석_결과.xlsx", use_container_width=True,
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    with d2:
+        try:
+            sig = (id(results), len(st.session_state.aa_interp), filter_desc)
+            if st.session_state.get("aa_pdf_sig") != sig:  # 결과가 바뀔 때만 다시 만든다
+                with st.spinner("PDF 만드는 중…"):
+                    st.session_state.aa_pdf = export_pdf.build(results, st.session_state.aa_interp, meta)
+                st.session_state.aa_pdf_sig = sig
+            pdf = st.session_state.aa_pdf
+            st.download_button("📄 PDF 보고서 다운로드", pdf, file_name="자동분석_보고서.pdf", mime="application/pdf",
+                               use_container_width=True)
+        except Exception as e:  # 글꼴 등 환경 문제는 이유만 보여 준다
+            st.warning(f"PDF를 만들지 못했습니다: {e}")
 
 if st.session_state.get("aa_sent"):
     with st.expander("AI에 보낸 내용 보기"):

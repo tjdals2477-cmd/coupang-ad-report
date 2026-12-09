@@ -247,7 +247,8 @@ def r3_position(df: pd.DataFrame, s: Schema) -> Result:
     summ["매출비중"] = summ["매출합계"] / total
     summ["권장 행동"] = summ["구역"].map(lambda x: QUAD_ACTION[x[0]])
     ex = {qn: g[g["구역"] == qn].nlargest(3, s.amount)[s.group].tolist() for qn in QUAD.values()}
-    facts = {"median_quantity": float(mq), "median_unit_price": round(float(mp), 0),
+    facts = {"quantity_col": s.quantity, "amount_col": s.amount,
+             "median_quantity": float(mq), "median_unit_price": round(float(mp), 0),
              "quadrants": summ.round(4).to_dict(orient="records"), "examples_top3_by_amount": ex}
     core = summ.iloc[0]
     summary = [f"기준선은 중앙값(판매량 {mq:,.0f}개, 개당 {mp:,.0f}원)입니다.",
@@ -323,6 +324,123 @@ def r4_period(df: pd.DataFrame, s: Schema, kind: str = "quantity", n: int = 15) 
                   "증감률 ±20% 기준으로 성장/하락을 나눴습니다.", {f"기간비교_{metric_name(s, kind)}": table})
 
 
+# ---------- R5 매출 감소 원인 (유입 · 전환 · 객단가) ----------
+CAUSE_COLOR = {"유입(노출)": C_MAIN, "전환(상세페이지)": C_BAD, "객단가": C_MID}
+CAUSE_ACTION = {
+    "유입(노출)": "검색 순위·광고 노출·아이템위너·품절 여부 확인",
+    "전환(상세페이지)": "상세페이지 첫 화면·가격 비교·리뷰·옵션 구성 점검",
+    "객단가": "할인·쿠폰 변화, 싼 옵션 쏠림 여부 확인",
+    "판매 중단": "품절·판매중지·노출 제외 여부부터 확인",
+    "아이템위너": "같은 상품 경쟁 판매자 가격·배송 확인, 위너 회복(가격·로켓그로스)",
+}
+
+
+def _find_col(df: pd.DataFrame, *keys: str) -> str | None:
+    return next((c for c in df.columns if any(k in str(c) for k in keys)), None)
+
+
+def r5_drop_cause(df: pd.DataFrame, s: Schema, n: int = 8) -> Result:
+    """매출 = 조회 × 전환율(주문/조회) × 주문당 매출. 로그 분해로 감소액을 세 요인에 나눈다."""
+    q = f"매출이 줄어든 {s.group}은(는) 노출 문제인가, 상세페이지 문제인가?"
+    if not (s.period and s.amount and s.views and s.orders and s.group):
+        return _fail("R5", q, "기간 2개 + 매출·조회·주문 열이 있어야 해요 (쿠팡 Wing 상품 인사이트 2개 기간).")
+    periods = list(pd.unique(df[s.period]))
+    if len(periods) < 2:
+        return _fail("R5", q, "기간이 1개뿐이에요.")
+    a, b = periods[0], periods[-1]
+    cart, win = _find_col(df, "장바구니"), _find_col(df, "아이템위너")
+    vals = [s.amount, s.views, s.orders] + [c for c in (cart,) if c]
+    g = df.groupby([s.group, s.period])[vals].sum().unstack(s.period).fillna(0)
+    if win:  # 아이템위너 비율은 조회 가중 평균
+        w = df.assign(_wv=df[win].fillna(0) * df[s.views]).groupby([s.group, s.period])[["_wv", s.views]].sum()
+        wr = (w["_wv"] / w[s.views].where(w[s.views] > 0)).unstack(s.period)
+    rows = []
+    for name in g.index:
+        R0, R1 = g.loc[name, (s.amount, a)], g.loc[name, (s.amount, b)]
+        if R1 >= R0 or R0 <= 0:
+            continue
+        V0, V1 = g.loc[name, (s.views, a)], g.loc[name, (s.views, b)]
+        O0, O1 = g.loc[name, (s.orders, a)], g.loc[name, (s.orders, b)]
+        row = {s.group: name, "이전 매출": R0, "최근 매출": R1, "매출 증감": R1 - R0,
+               "이전 조회": V0, "최근 조회": V1, "조회 증감률": (V1 / V0 - 1) if V0 else np.nan,
+               "이전 전환율": O0 / V0 if V0 else np.nan, "최근 전환율": O1 / V1 if V1 else np.nan,
+               "이전 주문당 매출": R0 / O0 if O0 else np.nan, "최근 주문당 매출": R1 / O1 if O1 else np.nan}
+        if cart:
+            C0, C1 = g.loc[name, (cart, a)], g.loc[name, (cart, b)]
+            row["이전 장바구니율"] = C0 / V0 if V0 else np.nan
+            row["최근 장바구니율"] = C1 / V1 if V1 else np.nan
+        if win:
+            row["이전 아이템위너"] = wr.loc[name, a] if a in wr else np.nan
+            row["최근 아이템위너"] = wr.loc[name, b] if b in wr else np.nan
+        d = R1 - R0
+        if V1 == 0:
+            parts, row["주원인"] = {"유입(노출)": d, "전환(상세페이지)": 0.0, "객단가": 0.0}, "판매 중단"
+        elif V0 == 0 or O0 == 0:
+            parts, row["주원인"] = {"유입(노출)": 0.0, "전환(상세페이지)": 0.0, "객단가": d}, "판단 어려움(이전 주문 0)"
+        elif O1 == 0 or R1 <= 0:  # 주문 0 또는 취소로 순매출 0 이하: 조회 감소분만큼은 유입, 나머지는 전환
+            tv = max(d, R0 * (V1 / V0 - 1)) if V1 < V0 else 0.0
+            parts = {"유입(노출)": tv, "전환(상세페이지)": d - tv, "객단가": 0.0}
+            row["주원인"] = min(parts, key=parts.get)
+        else:
+            lv, lc, lp = np.log(V1 / V0), np.log((O1 / V1) / (O0 / V0)), np.log((R1 / O1) / (R0 / O0))
+            tot = lv + lc + lp
+            parts = {k: d * v / tot if tot else 0.0
+                     for k, v in {"유입(노출)": lv, "전환(상세페이지)": lc, "객단가": lp}.items()}
+            row["주원인"] = min(parts, key=parts.get)
+        row.update(parts)
+        sig = []
+        if win and pd.notna(row.get("이전 아이템위너")) and pd.notna(row.get("최근 아이템위너"))                 and row["최근 아이템위너"] <= row["이전 아이템위너"] - 10:
+            sig.append(f"아이템위너 {row['이전 아이템위너']:.0f}→{row['최근 아이템위너']:.0f}%")
+        if V0 and V1 / V0 <= 0.7:
+            sig.append(f"조회 {V1 / V0 - 1:+.0%}")
+        if cart and V0 and V1 and row["이전 장바구니율"] and row["최근 장바구니율"] <= row["이전 장바구니율"] * 0.7:
+            sig.append("장바구니율↓(상세페이지 매력)")
+        if cart and V0 and V1 and O0 and row["최근 장바구니율"] >= row["이전 장바구니율"] * 0.95                 and pd.notna(row["최근 전환율"]) and row["최근 전환율"] <= row["이전 전환율"] * 0.8:
+            sig.append("담고 안 삼(가격·배송 비교)")
+        if O0 and O1 and row["최근 주문당 매출"] <= row["이전 주문당 매출"] * 0.85:
+            sig.append("주문당 매출↓(할인·싼 옵션)")
+        if V0 < 30:
+            sig.append("조회 적음(참고용)")
+        row["신호"] = " · ".join(sig)
+        rows.append(row)
+    if not rows:
+        return _fail("R5", q, "최근 기간에 매출이 줄어든 상품이 없어요.")
+    t = pd.DataFrame(rows).sort_values("매출 증감")
+    top = t.head(n)
+    sn = short_names(top[s.group].tolist(), 24)
+    lab = [sn[x] for x in top[s.group]]
+    fig = go.Figure()
+    for k in ("유입(노출)", "전환(상세페이지)", "객단가"):
+        fig.add_trace(go.Bar(y=lab, x=top[k], name=k, orientation="h", marker=dict(color=CAUSE_COLOR[k], cornerradius=6),
+                             hovertemplate=f"{k}: %{{x:,.0f}}원<extra></extra>"))
+    _layout(fig, 110 + 42 * len(top), showlegend=True, barmode="relative", legend=dict(orientation="h", y=1.08))
+    fig.update_yaxes(categoryorder="array", categoryarray=lab[::-1])
+    fig.update_xaxes(title="매출 감소액을 원인별로 나눈 값(원)")
+    counts = t["주원인"].value_counts().to_dict()
+    tot_drop = t["매출 증감"].sum()
+    by_cause = {k: float(t[k].sum()) for k in ("유입(노출)", "전환(상세페이지)", "객단가")}
+    main = min(by_cause, key=by_cause.get)
+    summary = [f"매출이 줄어든 {len(t)}개 상품, 합계 {fmt(-tot_drop, 'amount')} 감소.",
+               f"감소액의 {by_cause[main] / tot_drop:.0%}가 {main} 때문입니다." if tot_drop else ""]
+    r = top.iloc[0]
+    summary.append(f"가장 많이 준 {r[s.group]}: 주원인 {r['주원인']} (조회 {r['이전 조회']:,.0f}→{r['최근 조회']:,.0f})")
+    acts = [f"{k}: {CAUSE_ACTION[k]}" for k in dict.fromkeys(top["주원인"]) if k in CAUSE_ACTION][:3]
+    lost = top[top["신호"].str.contains("아이템위너", na=False)]
+    if len(lost):
+        acts.insert(0, f"아이템위너 하락 {len(lost)}개(예: {lost.iloc[0][s.group]}): {CAUSE_ACTION['아이템위너']}")
+        summary.append(f"감소 상위 중 {len(lost)}개는 아이템위너 비율이 10%p 이상 떨어졌습니다 → 노출이 경쟁 판매자로 넘어갔을 가능성.")
+    keep = [s.group, "주원인", "신호", "매출 증감", "이전 매출", "최근 매출", "조회 증감률", "이전 전환율", "최근 전환율",
+            "이전 주문당 매출", "최근 주문당 매출"] + [c for c in ("이전 장바구니율", "최근 장바구니율", "이전 아이템위너", "최근 아이템위너") if c in t]
+    facts = {"before": str(a), "after": str(b), "method": "매출=조회×(주문/조회)×(매출/주문), 로그 분해",
+             "dropped_products": int(len(t)), "total_drop": float(tot_drop), "drop_by_cause": by_cause,
+             "main_cause_counts": {k: int(v) for k, v in counts.items()},
+             "top": top[keep].round(4).to_dict(orient="records")}
+    caution = ("'조회'는 상세페이지 방문 수라 검색 노출수 자체는 아닙니다. 노출 문제로 보이면 광고 보고서의 노출수로 한 번 더 확인하세요."
+               + (" 조회가 30 미만인 상품은 전환율이 크게 흔들립니다." if (top["이전 조회"] < 30).any() else ""))
+    return Result("R5", q, f"매출 감소 원인 — {a} vs {b}", fig, top[keep], facts, [x for x in summary if x], acts, caution,
+                  {"감소원인_분해": t[[c for c in keep + ["유입(노출)", "전환(상세페이지)", "객단가"] if c in t]]})
+
+
 # ---------- R6 순위 이동 ----------
 def r6_rankshift(df: pd.DataFrame, s: Schema, n: int = 5) -> Result:
     q = f"판매량 순위와 매출 순위가 다른 {s.group}은(는)? 왜 다른가?"
@@ -370,6 +488,7 @@ CATALOG = {
     "R2": dict(label="옵션 쏠림(박스차트)", chart="박스차트 + 신호등", fn=r2_spread, kinds=True),
     "R3": dict(label="포지션 4칸", chart="산점도", fn=r3_position, kinds=False),
     "R4": dict(label="기간 비교", chart="아령 차트", fn=r4_period, kinds=True),
+    "R5": dict(label="매출 감소 원인", chart="원인별 막대", fn=r5_drop_cause, kinds=False),
     "R6": dict(label="순위 이동", chart="슬로프 차트", fn=r6_rankshift, kinds=False),
 }
 
@@ -404,13 +523,16 @@ def suggest(df: pd.DataFrame, s: Schema) -> list[dict]:
                             question="TOP5 상품의 옵션 판매가 한쪽에 몰려 있나?", reason=f"옵션 5개 이상 상품 {multi}개."))
     if s.group and s.amount and s.quantity:
         out.append(dict(recipe="R3", kind=None, question="많이 팔리는 상품 vs 비싸게 팔리는 상품 (4칸 지도)", reason="옵션 수와 상관없이 모든 상품 비교."))
+    if s.period and df[s.period].nunique() >= 2 and s.amount and s.views and s.orders:
+        out.append(dict(recipe="R5", kind=None, question="매출이 줄어든 상품은 노출 문제인가, 상세페이지 문제인가?",
+                        reason="조회·전환율·객단가로 감소 원인을 나눕니다."))
     if s.period and df[s.period].nunique() >= 2:
         out.append(dict(recipe="R4", kind="quantity" if s.quantity else "amount",
                         question="지난 기간보다 늘어난/줄어든 상품은?", reason=f"기간 {df[s.period].nunique()}개."))
     return out
 
 
-KEYWORDS = [("R4", r"늘|줄|지난|전월|비교|변화|증감|기간"), ("R6", r"순위.*(다른|차이)|왜.*순위"),
+KEYWORDS = [("R5", r"원인|이유|왜.*(줄|감소|떨어)|노출|상세|전환"), ("R4", r"늘|줄|지난|전월|비교|변화|증감|기간"), ("R6", r"순위.*(다른|차이)|왜.*순위"),
             ("R2", r"쏠|몰|분포|고르|옵션|박스"), ("R3", r"포지션|단가|비싸|싸게|4칸|산점"),
             ("R1", r"top|탑|순위|많이|상위|1등|베스트")]
 

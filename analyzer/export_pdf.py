@@ -1,0 +1,323 @@
+"""분석 결과 → PDF (A4 세로). 차트는 matplotlib로 다시 그려 이미지로 넣는다.
+
+한글 글꼴: Windows는 맑은 고딕, Streamlit Cloud(리눅스)는 packages.txt의 fonts-nanum(나눔고딕).
+"""
+from __future__ import annotations
+
+import glob
+import io
+from datetime import date
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+import numpy as np  # noqa: E402
+import pandas as pd  # noqa: E402
+from fpdf import FPDF  # noqa: E402
+from matplotlib import font_manager  # noqa: E402
+
+from .recipes import C_BAD, C_GOOD, C_LIGHT, C_MAIN, C_MID, C_WARN, CAUSE_COLOR, QUAD, QUAD_COLOR, short_names  # noqa: E402
+
+FONT_CANDIDATES = [
+    "C:/Windows/Fonts/malgun.ttf",
+    "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
+    "/System/Library/Fonts/Supplemental/AppleGothic.ttf",
+]
+SKY, SKY_BG, INK, SUB = (46, 143, 216), (238, 247, 254), (30, 58, 82), (106, 130, 153)
+MINT_BG, MINT_INK = (233, 248, 244), (19, 98, 79)
+
+
+def _font_path() -> str:
+    for p in FONT_CANDIDATES + sorted(glob.glob("/usr/share/fonts/**/Nanum*Gothic*.ttf", recursive=True)):
+        if glob.glob(p):
+            return p
+    raise RuntimeError("PDF용 한글 글꼴을 찾지 못했습니다 (맑은 고딕 / 나눔고딕).")
+
+
+def _setup_mpl(path: str) -> None:
+    font_manager.fontManager.addfont(path)
+    name = font_manager.FontProperties(fname=path).get_name()
+    plt.rcParams.update({"font.family": name, "axes.unicode_minus": False, "font.size": 10,
+                         "axes.edgecolor": "#D3E8F7", "axes.labelcolor": "#1E3A52", "xtick.color": "#4A6378",
+                         "ytick.color": "#1E3A52", "axes.grid": True, "grid.color": "#E6F1FA",
+                         "axes.spines.top": False, "axes.spines.right": False})
+
+
+def _png(fig) -> bytes:
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=170, bbox_inches="tight", facecolor="white")
+    plt.close(fig)
+    return buf.getvalue()
+
+
+# ---------- 레시피별 정적 차트 ----------
+def _barh(labels, values, color, fmt_fn, height=None):
+    fig, ax = plt.subplots(figsize=(7.2, height or 0.5 * len(labels) + 0.8))
+    y = np.arange(len(labels))
+    ax.barh(y, values, color=color, height=0.6)
+    ax.set_yticks(y, labels)
+    ax.invert_yaxis()
+    ax.grid(axis="y", visible=False)
+    mx = max(values) if len(values) else 1
+    for i, v in enumerate(values):
+        ax.text(v + mx * 0.01, i, fmt_fn(v), va="center", fontsize=9, color="#1E3A52")
+    ax.set_xlim(0, mx * 1.22)
+    return fig
+
+
+def _chart(r) -> bytes | None:
+    t = r.table
+    if r.key == "R1":
+        name, val = t.columns[1], t.columns[2]
+        sn = short_names(t[name].tolist(), 26)
+        money = "매출" in r.title
+        return _png(_barh([sn[x] for x in t[name]], t[val].tolist(), C_MAIN,
+                          (lambda v: f"{v / 10000:,.0f}만원") if money else (lambda v: f"{v:,.0f}개")))
+    if r.key == "R2":
+        sn = short_names(t["상품"].tolist(), 22)
+        grades = next((d for k, d in r.sheets.items() if k.startswith("옵션등급")), None)
+        fig, ax = plt.subplots(figsize=(7.2, 0.75 * len(t) + 0.8))
+        stats = [dict(label=sn[row["상품"]], whislo=row["최소"], q1=row["Q1"], med=row["중앙값"], q3=row["Q3"],
+                      whishi=row["최대"], fliers=[]) for _, row in t.iterrows()]
+        ax.bxp(stats, vert=False, showfliers=False, patch_artist=True, widths=0.5,
+               boxprops=dict(facecolor="#E3F1FC", edgecolor=C_MAIN), medianprops=dict(color=C_MAIN, linewidth=2),
+               whiskerprops=dict(color=C_MAIN), capprops=dict(color=C_MAIN))
+        if grades is not None:
+            gcol = grades.columns[1]
+            vcol = grades.columns[3]
+            cmap = {"주력": C_GOOD, "보통": C_MID, "점검": C_BAD, "단품": C_MID}
+            for i, prod in enumerate(t["상품"], 1):
+                d = grades[grades[gcol] == prod]
+                ax.scatter(d[vcol], [i] * len(d), c=[cmap[x] for x in d["등급"]], s=28, zorder=3,
+                           edgecolors="white", linewidths=0.6)
+        ax.invert_yaxis()
+        ax.set_xlabel("옵션별 값 (초록=주력 · 주황=점검)")
+        return _png(fig)
+    if r.key == "R3":
+        d = r.sheets.get("포지션_상품별")
+        if d is None:
+            return None
+        qty, amt = r.facts["quantity_col"], r.facts["amount_col"]
+        fig, ax = plt.subplots(figsize=(7.2, 4.6))
+        tot = d[amt].sum() if amt else 1
+        for qn in QUAD.values():
+            x = d[d["구역"] == qn]
+            ax.scatter(x[qty], x["개당 매출"], s=(np.sqrt(x[amt] / tot) * 420).clip(12, 500) if amt else 30,
+                       c=QUAD_COLOR[qn[0]], alpha=0.75, edgecolors="white", linewidths=0.6, label=qn)
+        ax.set_xscale("log")
+        ax.axvline(r.facts["median_quantity"], color=C_MID, ls="--", lw=1)
+        ax.axhline(r.facts["median_unit_price"], color=C_MID, ls="--", lw=1)
+        ax.set_xlabel(f"{qty} (로그 눈금)")
+        ax.set_ylabel("개당 매출(원)")
+        ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.14), ncol=2, frameon=False, fontsize=9)
+        return _png(fig)
+    if r.key == "R4":
+        name = t.columns[0]
+        d = t.head(15)
+        sn = short_names(d[name].tolist(), 24)
+        fig, ax = plt.subplots(figsize=(7.2, 0.36 * len(d) + 0.9))
+        y = np.arange(len(d))
+        for i, (_, row) in enumerate(d.iterrows()):
+            ax.plot([row["이전"], row["최근"]], [i, i], color="#BDEBDF" if row["최근"] >= row["이전"] else "#FAD3CA", lw=5,
+                    solid_capstyle="round", zorder=1)
+        ax.scatter(d["이전"], y, color=C_LIGHT, s=40, zorder=2, label=r.facts.get("before", "이전"))
+        ax.scatter(d["최근"], y, color=C_MAIN, s=40, zorder=3, label=r.facts.get("after", "최근"))
+        ax.set_yticks(y, [sn[x] for x in d[name]])
+        ax.invert_yaxis()
+        ax.grid(axis="y", visible=False)
+        ax.legend(loc="lower right", frameon=False, fontsize=9)
+        return _png(fig)
+    if r.key == "R5":
+        d = next(iter(r.sheets.values())).head(len(t))
+        name = d.columns[0]
+        sn = short_names(d[name].tolist(), 24)
+        fig, ax = plt.subplots(figsize=(7.2, 0.45 * len(d) + 1.0))
+        y = np.arange(len(d))
+        neg = np.zeros(len(d))
+        pos = np.zeros(len(d))
+        for k in ("유입(노출)", "전환(상세페이지)", "객단가"):
+            v = d[k].to_numpy(dtype=float)
+            left = np.where(v < 0, neg, pos)
+            ax.barh(y, v, left=left, color=CAUSE_COLOR[k], height=0.6, label=k)
+            neg += np.minimum(v, 0)
+            pos += np.maximum(v, 0)
+        ax.set_yticks(y, [sn[x] for x in d[name]])
+        ax.invert_yaxis()
+        ax.axvline(0, color="#9AA9BC", lw=1)
+        ax.grid(axis="y", visible=False)
+        ax.xaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{v / 10000:,.0f}만"))
+        ax.set_xlabel("매출 감소액을 원인별로 나눈 값")
+        ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.16), ncol=3, frameon=False, fontsize=9)
+        return _png(fig)
+    if r.key == "R6":
+        rows = r.facts["rows"]
+        name = list(rows[0].keys())[0]
+        sn = short_names([x[name] for x in rows], 20)
+        cap = max(max(x["매출 순위"], x["판매량 순위"]) for x in rows)
+        fig, ax = plt.subplots(figsize=(7.2, 0.45 * len(rows) + 0.8))
+        for x in rows:
+            y0, y1 = x["판매량 순위"], x["매출 순위"]
+            c = C_GOOD if y1 < y0 else C_BAD if y1 > y0 else C_LIGHT
+            ax.plot([0, 1], [y0, y1], color=c, lw=2.5, marker="o")
+            ax.text(-0.04, y0, f"{sn[x[name]]} {y0}위", ha="right", va="center", fontsize=9)
+            ax.text(1.04, y1, f"{y1}위 {sn[x[name]]}", ha="left", va="center", fontsize=9)
+        ax.set_xlim(-1.1, 2.1)
+        ax.set_ylim(cap + 0.7, 0.3)
+        ax.set_xticks([0, 1], ["판매량 순위", "매출 순위"])
+        ax.xaxis.tick_top()
+        ax.set_yticks([])
+        ax.grid(False)
+        for s in ax.spines.values():
+            s.set_visible(False)
+        return _png(fig)
+    return None
+
+
+# ---------- 표 ----------
+def _cell(v, col: str) -> str:
+    if v is None or (isinstance(v, float) and np.isnan(v)):
+        return "-"
+    if isinstance(v, (int, np.integer)):
+        return f"{v:,}"
+    if isinstance(v, (float, np.floating)):
+        if any(k in col for k in ("율", "률", "비중", "대비")):
+            if "증감" in col:
+                return f"{v:+.0%}"
+            if abs(v) <= 1.5:
+                return f"{v:.1%}"
+        return f"{v:,.0f}" if abs(v) >= 10 or float(v).is_integer() else f"{v:,.2f}"
+    s = str(v)
+    return s if len(s) <= 30 else s[:29] + "…"
+
+
+class _PDF(FPDF):
+    def footer(self):
+        self.set_y(-12)
+        self.set_font("ko", size=8)
+        self.set_text_color(*SUB)
+        self.cell(0, 6, f"자동 데이터 분석기 · {self.page_no()}", align="C")
+
+
+def _box(pdf: _PDF, title: str, lines: list[str], bg, ink) -> None:
+    if not lines:
+        return
+    pdf.set_fill_color(*bg)
+    pdf.set_draw_color(*bg)
+    x, y, w = pdf.l_margin, pdf.get_y(), pdf.epw
+    pdf.set_font("ko", size=9.5)
+    body = "\n".join(f"· {s}" for s in lines)
+    h = 7 + pdf.multi_cell(w - 8, 5.2, body, dry_run=True, output="HEIGHT") + 4
+    if y + h > pdf.page_break_trigger:
+        pdf.add_page()
+        y = pdf.get_y()
+    pdf.rect(x, y, w, h, style="F", round_corners=True, corner_radius=3)
+    pdf.set_xy(x + 4, y + 2.5)
+    pdf.set_text_color(*ink)
+    pdf.set_font("ko", size=10, style="B")
+    pdf.cell(0, 5, title, new_x="LMARGIN", new_y="NEXT")
+    pdf.set_x(x + 4)
+    pdf.set_font("ko", size=9.5)
+    pdf.multi_cell(w - 8, 5.2, body, new_x="LMARGIN", new_y="NEXT")
+    pdf.set_y(y + h + 3)
+
+
+def build(results, interp: dict, meta: dict) -> bytes:
+    fp = _font_path()
+    _setup_mpl(fp)
+    pdf = _PDF(format="A4")
+    pdf.add_font("ko", "", fp)
+    bold = fp.replace("malgun.ttf", "malgunbd.ttf").replace("NanumGothic.ttf", "NanumGothicBold.ttf")
+    pdf.add_font("ko", "B", bold if glob.glob(bold) else fp)
+    pdf.set_auto_page_break(True, margin=16)
+    pdf.set_margins(15, 15, 15)
+
+    # 표지
+    pdf.add_page()
+    pdf.set_fill_color(*SKY_BG)
+    pdf.rect(15, 15, pdf.epw, 42, style="F", round_corners=True, corner_radius=5)
+    pdf.set_xy(22, 22)
+    pdf.set_text_color(*SKY)
+    pdf.set_font("ko", "B", 20)
+    pdf.cell(0, 10, "데이터 분석 보고서", new_x="LMARGIN", new_y="NEXT")
+    pdf.set_x(22)
+    pdf.set_text_color(*INK)
+    pdf.set_font("ko", size=10)
+    info = f"{meta.get('format')} · {meta.get('rows', 0):,}행 · 작성 {date.today():%Y-%m-%d}"
+    pdf.cell(0, 6, info, new_x="LMARGIN", new_y="NEXT")
+    pdf.set_x(22)
+    pdf.set_text_color(*SUB)
+    files = ", ".join(meta.get("files", []))
+    pdf.multi_cell(pdf.epw - 14, 5, f"파일: {files}" + (f"\n필터: {meta['filter']}" if meta.get("filter") else ""))
+    pdf.set_y(64)
+    pdf.set_text_color(*INK)
+    pdf.set_font("ko", "B", 12)
+    pdf.cell(0, 8, "한눈에 보기", new_x="LMARGIN", new_y="NEXT")
+    for r in results:
+        if not r.ok:
+            continue
+        t = interp.get(r.key + r.question) or {}
+        first = (t.get("summary") or r.summary or [""])[0]
+        pdf.set_font("ko", "B", 10)
+        pdf.set_text_color(*SKY)
+        pdf.multi_cell(0, 5.5, f"Q. {r.question}", new_x="LMARGIN", new_y="NEXT")
+        pdf.set_font("ko", size=9.5)
+        pdf.set_text_color(*INK)
+        pdf.multi_cell(0, 5.2, f"   {first}", new_x="LMARGIN", new_y="NEXT")
+        pdf.ln(1.5)
+
+    # 결과별
+    for r in results:
+        pdf.add_page()
+        pdf.set_text_color(*INK)
+        pdf.set_font("ko", "B", 14)
+        pdf.multi_cell(0, 8, r.question, new_x="LMARGIN", new_y="NEXT")
+        pdf.set_font("ko", size=9)
+        pdf.set_text_color(*SUB)
+        pdf.cell(0, 5, r.title, new_x="LMARGIN", new_y="NEXT")
+        pdf.ln(2)
+        if not r.ok:
+            _box(pdf, "분석할 수 없음", r.summary, SKY_BG, INK)
+            continue
+        img = _chart(r)
+        if img:
+            w = pdf.epw
+            from PIL import Image
+            iw, ih = Image.open(io.BytesIO(img)).size
+            h = w * ih / iw
+            if h > 120:
+                h, w = 120, 120 * iw / ih
+            if pdf.get_y() + h > pdf.page_break_trigger:
+                pdf.add_page()
+            pdf.image(io.BytesIO(img), x=pdf.l_margin + (pdf.epw - w) / 2, w=w, h=h)
+            pdf.ln(3)
+        t = interp.get(r.key + r.question) or {}
+        _box(pdf, "AI 해석" if t else "해석", t.get("summary", r.summary), SKY_BG, INK)
+        _box(pdf, "할 일", t.get("actions", r.actions), MINT_BG, MINT_INK)
+        cau = t.get("caution", r.caution)
+        if cau:
+            pdf.set_font("ko", size=8.5)
+            pdf.set_text_color(*SUB)
+            pdf.multi_cell(0, 4.6, f"주의: {cau}", new_x="LMARGIN", new_y="NEXT")
+            pdf.ln(2)
+        tab = r.table.head(12)
+        cols = list(tab.columns)[:7]
+        if len(tab) and cols:
+            cells = [[_cell(row[c], str(c)) for c in cols] for _, row in tab.iterrows()]
+            wl = lambda s: sum(1.7 if ord(ch) > 0x1100 else 1 for ch in s)  # noqa: E731 한글은 더 넓게
+            widths = [min(max([wl(str(c))] + [wl(x[i]) for x in cells]), 40) + 2 for i, c in enumerate(cols)]
+            text_cols = [all(not ch.isdigit() for ch in x[i][:2]) for i in range(len(cols)) for x in cells[:1]]
+            pdf.set_font("ko", size=7.5)
+            pdf.set_text_color(*INK)
+            with pdf.table(col_widths=widths, text_align=["LEFT" if tc else "RIGHT" for tc in text_cols],
+                           headings_style=_heading_style(), line_height=4.6, borders_layout="HORIZONTAL_LINES",
+                           cell_fill_color=(250, 253, 255), cell_fill_mode="ROWS") as table:
+                table.row([str(c) for c in cols])
+                for x in cells:
+                    table.row(x)
+    return bytes(pdf.output())
+
+
+def _heading_style():
+    from fpdf.fonts import FontFace
+    return FontFace(emphasis="BOLD", color=(255, 255, 255), fill_color=SKY)

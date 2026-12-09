@@ -72,3 +72,23 @@ def test_period(data):
     assert r.ok
     flat = next(x for x in r.facts["top_gains"] if "M바" in x["상품명"])
     assert (flat["이전"], flat["최근"]) == (17, 72)
+
+
+def test_drop_cause(data):
+    _, day, s = data
+    r = recipes.r5_drop_cause(day, s)
+    assert r.ok and r.facts["dropped_products"] == 43
+    top = r.facts["top"][0]
+    assert top["상품명"] == "데이온 LED 할로겐 MR16 8W 12V" and top["주원인"] == "유입(노출)"
+    assert "아이템위너" in top["신호"]
+    by = r.facts["drop_by_cause"]
+    assert abs(sum(by.values()) - r.facts["total_drop"]) < 1  # 세 요인 합 = 감소액
+
+
+def test_pdf(data):
+    from analyzer import export_pdf
+    _, day, s = data
+    res = [recipes.run(k, day, s, kd) for k, kd in
+           [("R5", None), ("R1", "amount"), ("R2", "quantity"), ("R3", None), ("R4", "quantity"), ("R6", None)]]
+    b = export_pdf.build(res, {}, dict(format=s.format_label, files=["a", "b"], rows=len(day), filter=""))
+    assert b[:5] == b"%PDF-" and len(b) > 50_000
