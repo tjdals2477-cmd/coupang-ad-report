@@ -10,7 +10,7 @@ from openpyxl.chart import BarChart, Reference
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
-HDR = PatternFill("solid", fgColor="1F3864")
+HDR = PatternFill("solid", fgColor="2E8FD8")
 THIN = Side(style="thin", color="D9D9D9")
 BORDER = Border(top=THIN, bottom=THIN, left=THIN, right=THIN)
 PCT_HINT = re.compile(r"비중|비율|율|대비|share", re.I)
@@ -59,7 +59,7 @@ def build(results, data: pd.DataFrame, interp: dict, meta: dict) -> bytes:
     r = 5
     for res in results:
         t = interp.get(res.key + res.question, {})
-        ws.cell(r, 1, f"Q. {res.question}").font = Font(bold=True, size=12, color="1F3864")
+        ws.cell(r, 1, f"Q. {res.question}").font = Font(bold=True, size=12, color="1E5F92")
         r += 1
         for line in t.get("summary", res.summary):
             ws.cell(r, 1, f"· {line}")

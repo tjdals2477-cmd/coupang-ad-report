@@ -12,8 +12,10 @@ import plotly.graph_objects as go
 
 from .formats import Schema
 
-C_MAIN, C_GOOD, C_MID, C_BAD, C_WARN, C_LIGHT = "#378ADD", "#1D9E75", "#888780", "#D85A30", "#BA7517", "#B4B2A9"
-FONT = dict(family="Malgun Gothic, Apple SD Gothic Neo, sans-serif", size=13)
+# 하늘색 기본 + 부드러운 신호색 (주력=민트, 점검=코랄)
+C_MAIN, C_GOOD, C_MID, C_BAD, C_WARN, C_LIGHT = "#3A9EE4", "#2BB39A", "#9AA9BC", "#EE8B78", "#F2A65A", "#BFD9EE"
+GRID = "#E6F1FA"
+FONT = dict(family="Pretendard, Malgun Gothic, Apple SD Gothic Neo, sans-serif", size=13, color="#1E3A52")
 
 
 @dataclass
@@ -84,9 +86,9 @@ def group_totals(df: pd.DataFrame, s: Schema) -> pd.DataFrame:
 
 def _layout(fig: go.Figure, height: int, **kw) -> go.Figure:
     fig.update_layout(height=height, font=FONT, margin=dict(l=10, r=20, t=30, b=40),
-                      plot_bgcolor="white", paper_bgcolor="white", showlegend=kw.pop("showlegend", False), **kw)
-    fig.update_xaxes(gridcolor="#EEEDE8", zeroline=False)
-    fig.update_yaxes(gridcolor="#EEEDE8", zeroline=False)
+                      plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)", showlegend=kw.pop("showlegend", False), **kw)
+    fig.update_xaxes(gridcolor=GRID, zeroline=False)
+    fig.update_yaxes(gridcolor=GRID, zeroline=False)
     return fig
 
 
@@ -107,7 +109,7 @@ def r1_top(df: pd.DataFrame, s: Schema, kind: str = "amount", n: int = 5) -> Res
     top["전체 대비"] = top[col] / total if total else 0
     other = [c for c in (s.amount, s.quantity) if c and c != col]
     sn = short_names(top[s.group].tolist(), 26)
-    fig = go.Figure(go.Bar(x=top[col], y=[sn[x] for x in top[s.group]], orientation="h", marker_color=C_MAIN,
+    fig = go.Figure(go.Bar(x=top[col], y=[sn[x] for x in top[s.group]], orientation="h", marker=dict(color=C_MAIN, cornerradius=8),
                            text=[fmt(v, kind) for v in top[col]], textposition="outside",
                            hovertext=top[s.group], hovertemplate="%{hovertext}<br>%{x:,.0f}<extra></extra>"))
     _layout(fig, 70 + 48 * len(top))
@@ -171,8 +173,8 @@ def r2_spread(df: pd.DataFrame, s: Schema, kind: str = "quantity", n: int = 5) -
         if st["n"] >= 2:
             fig.add_trace(go.Box(y=[label], q1=[st["q1"]], median=[st["median"]], q3=[st["q3"]],
                                  lowerfence=[st["min"]], upperfence=[st["max"]], orientation="h",
-                                 fillcolor="rgba(55,138,221,0.15)", line=dict(color=C_MAIN, width=1.5),
-                                 hoverinfo="skip", width=0.5))
+                                 fillcolor="rgba(58,158,228,0.14)", line=dict(color=C_MAIN, width=1.5),
+                                 hoverinfo="skip", width=0.55))
         gr = [r for r in rows if r[s.group] == gname]
         fig.add_trace(go.Scatter(x=[r[col] for r in gr], y=[label] * len(gr), mode="markers",
                                  marker=dict(size=10, color=[color[r["등급"]] for r in gr], line=dict(color="white", width=1)),
@@ -291,7 +293,7 @@ def r4_period(df: pd.DataFrame, s: Schema, kind: str = "quantity", n: int = 15) 
     for _, r in top.iterrows():
         up = r["최근"] >= r["이전"]
         fig.add_trace(go.Scatter(x=[r["이전"], r["최근"]], y=[sn[r[s.group]]] * 2, mode="lines",
-                                 line=dict(color="#9FE1CB" if up else "#F5C4B3", width=5), hoverinfo="skip",
+                                 line=dict(color="#BDEBDF" if up else "#FAD3CA", width=5), hoverinfo="skip",
                                  showlegend=False))
     lab = [sn[x] for x in top[s.group]]
     fig.add_trace(go.Scatter(x=top["이전"], y=lab, mode="markers", name=str(a), marker=dict(size=11, color=C_LIGHT),

@@ -15,11 +15,13 @@ from analyzer import ai, combine, export_excel, formats, loader, profiler, recip
 
 APP_VERSION = "0.1.0"
 st.markdown("""<style>
-.card{border:1px solid #D9D9D9;border-radius:10px;padding:12px 16px;margin:4px 0;background:#fff}
-.k{color:#5F5E5A;font-size:13px}.v{font-size:20px;font-weight:600;color:#1F3864}
-.sum{background:#F1F6FC;border-radius:10px;padding:12px 16px;line-height:1.7}
-.act{background:#E1F5EE;border-radius:10px;padding:10px 16px;margin-top:8px;color:#085041}
-.cau{color:#7F7F7F;font-size:13px;margin-top:6px}
+.card{background:#fff;border:1px solid #D3E8F7;border-radius:20px;padding:14px 18px;margin:4px 0;
+      box-shadow:0 2px 12px rgba(46,143,216,.07)}
+.k{color:#6A8299;font-size:13px}.v{font-size:18px;font-weight:700;color:#1E5F92;line-height:1.35}
+.card,.sum,.act,.cau{word-break:keep-all;overflow-wrap:anywhere}
+.sum{background:#EEF7FE;border-radius:18px;padding:14px 18px;line-height:1.75}
+.act{background:#E9F8F4;border-radius:18px;padding:12px 18px;margin-top:10px;color:#13624F;line-height:1.7}
+.cau{color:#7A8DA0;font-size:13px;margin-top:8px;padding-left:6px}
 </style>""", unsafe_allow_html=True)
 
 
@@ -217,36 +219,37 @@ results = st.session_state.get("aa_results")
 if results:
     st.header("3. 차트와 해석")
     for r in results:
-        st.subheader(r.question)
-        if not r.ok:
-            st.warning(r.summary[0])
-            continue
-        key = r.key + r.question
-        t = st.session_state.aa_interp.get(key)
-        if t is None and use_ai:
-            with st.spinner("해석 작성 중…"):
-                fj = json.dumps(r.facts, ensure_ascii=False, default=str)
-                t = ai_interpret_cached(r.question, fj, tuple(schema.notes))
-            st.session_state.aa_sent.append((f"해석 · {r.question}", ai.interpret_payload(r.question, r.facts, schema.notes)))
-            st.session_state.aa_interp[key] = t or {}
-        t = t or {}
-        left, right = st.columns([3, 2])
-        with left:
-            if r.fig is not None:
-                st.plotly_chart(r.fig, use_container_width=True, config={"displaylogo": False})
-        with right:
-            src = "AI 해석" if t else "규칙 해석"
-            lines = "".join(f"<div>· {x}</div>" for x in t.get("summary", r.summary))
-            st.markdown(f'<div class="sum"><b>{src}</b>{lines}</div>', unsafe_allow_html=True)
-            acts = t.get("actions", r.actions)
-            if acts:
-                st.markdown('<div class="act"><b>할 일</b>' + "".join(f"<div>· {x}</div>" for x in acts) + "</div>",
-                            unsafe_allow_html=True)
-            cau = t.get("caution", r.caution)
-            if cau:
-                st.markdown(f'<div class="cau">주의: {cau}</div>', unsafe_allow_html=True)
-        with st.expander("표 보기"):
-            st.dataframe(r.table, hide_index=True, use_container_width=True)
+        with st.container(border=True):
+            st.subheader(r.question)
+            if not r.ok:
+                st.warning(r.summary[0])
+                continue
+            key = r.key + r.question
+            t = st.session_state.aa_interp.get(key)
+            if t is None and use_ai:
+                with st.spinner("해석 작성 중…"):
+                    fj = json.dumps(r.facts, ensure_ascii=False, default=str)
+                    t = ai_interpret_cached(r.question, fj, tuple(schema.notes))
+                st.session_state.aa_sent.append((f"해석 · {r.question}", ai.interpret_payload(r.question, r.facts, schema.notes)))
+                st.session_state.aa_interp[key] = t or {}
+            t = t or {}
+            left, right = st.columns([3, 2])
+            with left:
+                if r.fig is not None:
+                    st.plotly_chart(r.fig, use_container_width=True, config={"displaylogo": False})
+            with right:
+                src = "AI 해석" if t else "규칙 해석"
+                lines = "".join(f"<div>· {x}</div>" for x in t.get("summary", r.summary))
+                st.markdown(f'<div class="sum"><b>{src}</b>{lines}</div>', unsafe_allow_html=True)
+                acts = t.get("actions", r.actions)
+                if acts:
+                    st.markdown('<div class="act"><b>할 일</b>' + "".join(f"<div>· {x}</div>" for x in acts) + "</div>",
+                                unsafe_allow_html=True)
+                cau = t.get("caution", r.caution)
+                if cau:
+                    st.markdown(f'<div class="cau">주의: {cau}</div>', unsafe_allow_html=True)
+            with st.expander("표 보기"):
+                st.dataframe(r.table, hide_index=True, use_container_width=True)
 
     # ---------- 4. 내보내기 ----------
     st.header("4. 내보내기")
