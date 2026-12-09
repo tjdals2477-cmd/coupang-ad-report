@@ -82,7 +82,7 @@ def stat_card(k: str, items: list[tuple[str, str]]) -> str:
     return f'<div class="card"><div class="k">{k}</div><div class="stats">{cells}</div></div>'
 
 
-BADGE = {"판매 중단": ("#F1EFE8", "#444441"), "아이템위너": ("#FAECE7", "#993C1D"), "광고": ("#E3F0FC", "#185FA5"),
+BADGE = {"대량 주문": ("#FFF4D6", "#7A5A00"), "판매 중단": ("#F1EFE8", "#444441"), "아이템위너": ("#FAECE7", "#993C1D"), "광고": ("#E3F0FC", "#185FA5"),
          "유입": ("#E3F0FC", "#185FA5"), "자연": ("#E1F5EE", "#0F6E56"), "상세": ("#FCEFD9", "#854F0B"),
          "전환": ("#FCEFD9", "#854F0B"), "객단가": ("#EEEDFE", "#3C3489")}
 

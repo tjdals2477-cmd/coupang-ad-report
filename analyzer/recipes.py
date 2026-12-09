@@ -426,6 +426,60 @@ def _find_col(df: pd.DataFrame, *keys: str) -> str | None:
     return next((c for c in df.columns if any(k in str(c) for k in keys)), None)
 
 
+BULK = "대량 주문·취소 변동"
+BULK_ACTION = ("일시적 변동 가능성 큼 — 광고·상세페이지 손대기 전에 큰 주문 고객(업체) 재구매 여부와 취소 사유(Wing 취소 내역)부터 확인, "
+               "대량 묶음 옵션·대량 구매 문의 안내 검토")
+
+
+def bulk_check(df: pd.DataFrame, s: Schema, name, a, b) -> dict | None:
+    """주문 수는 그대로인데 주문당 매출만 크게 줄었고, 그 원인이 '한 주문에 여러 개 사던 큰 주문이 빠짐' 또는
+    '취소 증가'로 설명되면 정보를 돌려준다. (상품 약화가 아니라 일시적 변동)"""
+    qty = s.quantity
+    if not (s.period and s.item and qty and s.orders and s.amount):
+        return None
+    d = df[df[s.group] == name]
+    cancel = _find_col(d, "취소 금액")
+    vals = [s.amount, s.orders, qty] + ([cancel] if cancel else [])
+    g = d.groupby([s.item, s.period])[vals].sum(numeric_only=True).unstack(s.period).fillna(0)
+    if (s.amount, a) not in g.columns or (s.amount, b) not in g.columns:
+        return None
+    R0, R1 = g[(s.amount, a)].sum(), g[(s.amount, b)].sum()
+    O0, O1 = g[(s.orders, a)].sum(), g[(s.orders, b)].sum()
+    if R1 >= R0 or O0 < 5 or O1 < O0 * 0.9:
+        return None
+    aov0, aov1 = R0 / O0, (R1 / O1 if O1 else 0)
+    if aov1 > aov0 * 0.85:
+        return None
+    diff = g[(s.amount, b)] - g[(s.amount, a)]
+    k = diff.idxmin()
+    uo0 = g.loc[k, (qty, a)] / g.loc[k, (s.orders, a)] if g.loc[k, (s.orders, a)] else np.nan
+    uo1 = g.loc[k, (qty, b)] / g.loc[k, (s.orders, b)] if g.loc[k, (s.orders, b)] else np.nan
+    can0 = abs(g[(cancel, a)].sum()) if cancel else 0.0
+    can1 = abs(g[(cancel, b)].sum()) if cancel else 0.0
+    bulk = pd.notna(uo0) and uo0 >= 1.3 and (pd.isna(uo1) or uo1 <= uo0 * 0.8)
+    canc = can1 - can0 >= 0.3 * (R0 - R1)
+    if not (bulk or canc):
+        return None
+    on = str(k).split(",", 1)[-1].strip() if "," in str(k) else str(k)
+    return {"option": k, "option_short": on, "opt_r0": float(g.loc[k, (s.amount, a)]), "opt_r1": float(g.loc[k, (s.amount, b)]),
+            "opt_share": float(-diff[k] / (R0 - R1)), "uo0": uo0, "uo1": uo1, "o0": O0, "o1": O1,
+            "aov0": aov0, "aov1": aov1, "can0": can0, "can1": can1, "bulk": bool(bulk), "cancel": bool(canc)}
+
+
+def bulk_why(x: dict) -> str:
+    w = [f"주문 {x['o0']:,.0f}→{x['o1']:,.0f}건 유지, 주문당 매출 {x['aov0']:,.0f}→{x['aov1']:,.0f}원 ({x['aov1'] / x['aov0'] - 1:+.0%})"]
+    return " · ".join(w)
+
+
+def bulk_more(x: dict) -> list[str]:
+    m = [f"{x['option_short']} {_chg(x['opt_r0'], x['opt_r1'])}" + (" — 이 옵션 하나가 전체 감소보다 큼" if x["opt_share"] > 1 else f" (감소의 {x['opt_share']:.0%})")]
+    if pd.notna(x["uo0"]):
+        m.append(f"그 옵션 주문당 수량 {x['uo0']:.1f}→" + (f"{x['uo1']:.1f}개" if pd.notna(x["uo1"]) else "주문 없음"))
+    if x["can1"] or x["can0"]:
+        m.append(f"취소 {_man(x['can0'])}→{_man(x['can1'])}")
+    return m
+
+
 def r5_drop_cause(df: pd.DataFrame, s: Schema, n: int = 8) -> Result:
     """매출 = 조회 × 전환율(주문/조회) × 주문당 매출. 로그 분해로 감소액을 세 요인에 나눈다."""
     q = f"매출이 줄어든 {s.group}은(는) 노출 문제인가, 상세페이지 문제인가?"
@@ -475,6 +529,9 @@ def r5_drop_cause(df: pd.DataFrame, s: Schema, n: int = 8) -> Result:
                      for k, v in {"유입(노출)": lv, "전환(상세페이지)": lc, "객단가": lp}.items()}
             row["주원인"] = min(parts, key=parts.get)
         row.update(parts)
+        bk = bulk_check(df, s, name, a, b) if row["주원인"] not in ("판매 중단",) else None
+        if bk:
+            row["주원인"], row["_bulk"] = BULK, bk
         sig = []
         if win and pd.notna(row.get("이전 아이템위너")) and pd.notna(row.get("최근 아이템위너"))                 and row["최근 아이템위너"] <= row["이전 아이템위너"] - 10:
             sig.append(f"아이템위너 {row['이전 아이템위너']:.0f}→{row['최근 아이템위너']:.0f}%")
@@ -514,6 +571,10 @@ def r5_drop_cause(df: pd.DataFrame, s: Schema, n: int = 8) -> Result:
     r = top.iloc[0]
     summary.append(f"가장 많이 준 {r[s.group]}: 주원인 {r['주원인']} (조회 {r['이전 조회']:,.0f}→{r['최근 조회']:,.0f})")
     acts = [f"{k}: {CAUSE_ACTION[k]}" for k in dict.fromkeys(top["주원인"]) if k in CAUSE_ACTION][:3]
+    nb = int((t["주원인"] == BULK).sum())
+    if nb:
+        acts.insert(0, f"{BULK} {nb}개: {BULK_ACTION}")
+        summary.append(f"{nb}개는 주문 수는 그대로인데 큰 주문(여러 개 구매)이 빠지거나 취소돼 줄었습니다 — 상품이 약해진 게 아닐 수 있어요.")
     lost = top[top["신호"].str.contains("아이템위너", na=False)]
     if len(lost):
         acts.insert(0, f"아이템위너 하락 {len(lost)}개(예: {lost.iloc[0][s.group]}): {CAUSE_ACTION['아이템위너']}")
@@ -537,16 +598,18 @@ def r5_drop_cause(df: pd.DataFrame, s: Schema, n: int = 8) -> Result:
             why = f"구매전환율 {_pp(x['이전 전환율'], x['최근 전환율'])}"
         elif c == "객단가":
             why = f"주문당 매출 {_man(x['이전 주문당 매출'])}→{_man(x['최근 주문당 매출'])}"
+        elif c == BULK:
+            why = bulk_why(x["_bulk"])
         else:
             why = "이전 주문이 없어 비교 어려움"
-        more = [f"조회 {x['이전 조회']:,.0f}→{x['최근 조회']:,.0f}"]
+        more = (bulk_more(x["_bulk"]) if c == BULK else []) + [f"조회 {x['이전 조회']:,.0f}→{x['최근 조회']:,.0f}"]
         if _pp(x["이전 전환율"], x["최근 전환율"]):
             more.append(f"전환율 {_pp(x['이전 전환율'], x['최근 전환율'])}")
         if "이전 아이템위너" in x and _pp(x.get("이전 아이템위너"), x.get("최근 아이템위너"), False) and "아이템위너" not in x["신호"]:
             more.append(f"위너 {_pp(x['이전 아이템위너'], x['최근 아이템위너'], False)}")
         if x["신호"]:
             more.append(x["신호"])
-        act = CAUSE_ACTION["아이템위너"] if "아이템위너" in x["신호"] else CAUSE_ACTION.get(c, "숫자를 직접 확인")
+        act = BULK_ACTION if c == BULK else CAUSE_ACTION["아이템위너"] if "아이템위너" in x["신호"] else CAUSE_ACTION.get(c, "숫자를 직접 확인")
         drows.append({s.group: x[s.group], "쿠팡 검색 ID": id_cell(ids, x[s.group]), "판정": c, "매출 변화": _chg(x["이전 매출"], x["최근 매출"]),
                       "핵심 근거": why, "함께 볼 숫자": " · ".join(more), "할 일": act})
     diag = pd.DataFrame(drows)
@@ -564,6 +627,7 @@ VERDICT_ACTION = {
     "자연 검색 유입 감소": "검색 순위 점검: 상품명 키워드·리뷰 수·판매량 지수, 경쟁 상품 신규 진입 확인",
     "상세페이지·가격(전환)": "썸네일·첫 화면·가격 비교·리뷰·옵션 구성 점검 (유입은 유지됨)",
     "객단가·기타": "할인·쿠폰, 싼 옵션 쏠림 확인",
+    BULK: BULK_ACTION,
 }
 VERDICT_COLOR = {"광고 클릭": C_MAIN, "자연 조회": "#7CC4F2"}
 
@@ -598,10 +662,13 @@ def r7_ads_cause(df: pd.DataFrame, s: Schema, n: int = 10, linked=None) -> Resul
         W1 = float(y["아이템위너"]) if y is not None and "아이템위너" in y and pd.notna(y["아이템위너"]) else np.nan
         cvr0, cvr1 = (O0 / V0 if V0 else np.nan), (O1 / V1 if V1 else np.nan)
         dv = V1 - V0
+        bk = None
         if V1 == 0:
             v = "판매 중단·노출 제외"
         elif pd.notna(W0) and pd.notna(W1) and W1 <= W0 - 10 and dv < 0:
             v = "아이템위너 상실"
+        elif (bk := bulk_check(df, s, name, a, b)):
+            v = BULK
         elif dv < 0 and V0 and dv / V0 <= -0.15:
             dc, dn = C1 - C0, dv - (C1 - C0)   # 조회 변화 = 광고 클릭 변화 + 자연 조회 변화
             if dc < dn:
@@ -619,7 +686,7 @@ def r7_ads_cause(df: pd.DataFrame, s: Schema, n: int = 10, linked=None) -> Resul
                      "이전 아이템위너": W0, "최근 아이템위너": W1, "이전 전환율": cvr0, "최근 전환율": cvr1,
                      "이전 광고매출": g(x, "광고 매출"), "최근 광고매출": g(y, "광고 매출"),
                      "이전 자연매출": g(x, "자연 매출"), "최근 자연매출": g(y, "자연 매출"),
-                     "이전 광고비": g(x, "광고비"), "최근 광고비": g(y, "광고비")})
+                     "이전 광고비": g(x, "광고비"), "최근 광고비": g(y, "광고비"), "_bulk": bk})
     if not rows:
         return _fail("R7", q, "최근 기간에 매출이 줄어든 상품이 없어요.")
     r = pd.DataFrame(rows).sort_values("매출 증감")
@@ -651,7 +718,7 @@ def r7_ads_cause(df: pd.DataFrame, s: Schema, n: int = 10, linked=None) -> Resul
     facts = {"periods": rng, "match_ad_impressions": round(linked.match_imp, 3), "dropped_products": int(len(r)),
              "total_drop": float(tot), "drop_by_verdict": {k: float(v) for k, v in by.items()},
              "verdict_counts": {k: int(v) for k, v in cnt.items()},
-             "rule": "조회=광고 클릭+자연 조회. 위너 -10%p↑=위너 상실, 조회 -15%↑ 중 광고 노출 -30%↑이고 광고 클릭 감소가 절반 이상=광고 노출 감소, 그 외=자연 검색 감소, 조회 유지+전환율 -20%↑=상세페이지",
+             "rule": "조회=광고 클릭+자연 조회. 위너 -10%p↑=위너 상실, 주문 수 유지(-10% 이내)+주문당 매출 -15%↑이고 큰 주문(주문당 수량↓) 또는 취소 증가로 설명되면=대량 주문·취소 변동, 조회 -15%↑ 중 광고 노출 -30%↑이고 광고 클릭 감소가 절반 이상=광고 노출 감소, 그 외=자연 검색 감소, 조회 유지+전환율 -20%↑=상세페이지",
              "top": top[keep].round(4).to_dict(orient="records")}
     caution = (f"광고 기간: {', '.join(f'{k} {v}' for k, v in rng.items())} — 판매 파일 기간과 같아야 정확합니다. "
                "광고 클릭이 모두 상세페이지 조회로 잡힌다고 가정했습니다. 광고 매출은 14일 기준이라 자연 매출이 조금 작게 보일 수 있습니다.")
@@ -667,8 +734,9 @@ def r7_ads_cause(df: pd.DataFrame, s: Schema, n: int = 10, linked=None) -> Resul
                "광고 클릭률 하락": f"광고 노출 유지, 광고 클릭 {dc:+,.0f}",
                "자연 검색 유입 감소": f"자연 조회 {dn:+,.0f} (광고 {dc:+,.0f})",
                "상세페이지·가격(전환)": f"구매전환율 {_pp(cv0, cv1)} (조회 {x['조회 증감']:+,.0f})",
+               BULK: bulk_why(x["_bulk"]) if v == BULK else "",
                }.get(v, "조회·전환 유지 → 주문당 매출 감소")
-        more = [f"조회 {x['조회 증감']:+,.0f} = 광고 {dc:+,.0f} + 자연 {dn:+,.0f}"]
+        more = (bulk_more(x["_bulk"]) if v == BULK else []) + [f"조회 {x['조회 증감']:+,.0f} = 광고 {dc:+,.0f} + 자연 {dn:+,.0f}"]
         if _pp(x["이전 아이템위너"], x["최근 아이템위너"], False) and v != "아이템위너 상실":
             more.append(f"위너 {_pp(x['이전 아이템위너'], x['최근 아이템위너'], False)}")
         if _pp(cv0, cv1) and v != "상세페이지·가격(전환)":

@@ -125,6 +125,13 @@ def test_sales_ads_link():
     assert top["상품명"] == "데이온 LED 할로겐 MR16 8W 12V" and top["판정"] == "아이템위너 상실"
     row = next(x for x in r.facts["top"] if "WIFI" in x["상품명"])
     assert row["판정"] == "광고 노출 감소"
+    # MR16 5W: 주문 수는 그대로, 주백색 10개의 대량 주문이 빠지고 취소가 늘어 매출 감소 → 대량 주문 판정
+    mr5 = next(x for x in r.facts["top"] if "MR16 5W" in x["상품명"])
+    assert mr5["판정"] == recipes.BULK
+    d5 = r.diag[r.diag["상품명"].str.contains("MR16 5W")].iloc[0]
+    assert "주백색, 10개" in d5["함께 볼 숫자"] and "1.8→1.0" in d5["함께 볼 숫자"]
+    r5 = recipes.run("R5", day, s)
+    assert r5.diag[r5.diag["상품명"].str.contains("MR16 5W")].iloc[0]["판정"] == recipes.BULK
     for x in r.facts["top"]:  # 조회 변화 = 광고 클릭 변화 + 자연 조회 변화
         assert abs(x["광고 클릭 증감"] + x["자연 조회 증감"] - x["조회 증감"]) < 1e-6
     b = export_pdf.build([r], {}, dict(format=s.format_label, files=MONTHLY, rows=len(day), filter=""))
@@ -213,3 +220,24 @@ def test_xls_html_and_long_ids():
     t.astype(str).to_excel(buf, index=False)
     d = loader.load("t.xlsx", buf.getvalue())[0].df
     assert not pd.api.types.is_numeric_dtype(d["바코드번호"]) and d["바코드번호"].iloc[0] == "538009957402" and d["매출"].dtype.kind in "iuf"
+
+
+def test_bulk_check_synthetic():
+    from analyzer.formats import Schema
+    rows = []
+    for per, big in (("10월", True), ("11월", False)):
+        # 주문 20건씩, 10월엔 '10개 묶음' 옵션에 한 번에 5개씩 사는 큰 주문 2건
+        rows.append({"기간": per, "상품명": "A", "옵션명": "A, 1개", "매출": 20 * 1000, "주문": 20, "판매량": 20, "조회": 400})
+        rows.append({"기간": per, "상품명": "A", "옵션명": "A, 10개", "매출": (12 if big else 2) * 9000,
+                     "주문": 2, "판매량": 12 if big else 2, "조회": 50})
+        # B: 주문 자체가 절반으로 → 대량 주문 판정 아님
+        rows.append({"기간": per, "상품명": "B", "옵션명": "B, 1개", "매출": (40 if big else 20) * 1000,
+                     "주문": 40 if big else 20, "판매량": 40 if big else 20, "조회": 800 if big else 400})
+    df = pd.DataFrame(rows)
+    s = Schema(group="상품명", item="옵션명", amount="매출", quantity="판매량", views="조회", orders="주문", period="기간")
+    a = recipes.bulk_check(df, s, "A", "10월", "11월")
+    assert a and a["bulk"] and a["option_short"] == "10개" and a["uo0"] == 6 and a["uo1"] == 1
+    assert recipes.bulk_check(df, s, "B", "10월", "11월") is None
+    r = recipes.run("R5", df, s)
+    v = dict(zip(r.diag["상품명"], r.diag["판정"]))
+    assert v["A"] == recipes.BULK and v["B"] != recipes.BULK
