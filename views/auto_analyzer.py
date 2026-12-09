@@ -11,7 +11,7 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
-from analyzer import ai, combine, export_excel, export_pdf, formats, loader, profiler, recipes
+from analyzer import ai, combine, export_excel, export_pdf, formats, link, loader, profiler, recipes
 
 APP_VERSION = "0.1.0"
 st.markdown("""<style>
@@ -28,6 +28,12 @@ st.markdown("""<style>
 @st.cache_data(show_spinner=False, ttl=3600, max_entries=16)
 def load_cached(name: str, data: bytes) -> list[loader.Sheet]:
     return loader.load(name, data)
+
+
+@st.cache_data(show_spinner="광고 보고서 정리 중…", ttl=3600, max_entries=4)
+def ads_prepared(sig: tuple, _groups) -> pd.DataFrame:
+    parts = [link.prepare_ads(combine.stack(g)[0]) for g in _groups]
+    return pd.concat(parts, ignore_index=True)
 
 
 @st.cache_data(show_spinner=False, ttl=3600, max_entries=16)
@@ -87,13 +93,17 @@ if not sheets:
     st.stop()
 
 groups = combine.group_sheets(sheets)
+ad_groups = [g for g in groups if link.is_ads(g[0].df)]
+main_groups = [g for g in groups if not link.is_ads(g[0].df)] or groups
 st.header("1. 데이터 진단")
-if len(groups) > 1:
-    opts = [f"{g[0].label}" + (f" 외 {len(g) - 1}개 (같은 양식)" if len(g) > 1 else "") for g in groups]
-    gi = st.radio("분석할 데이터", range(len(groups)), format_func=lambda i: opts[i], horizontal=True)
+if len(main_groups) > 1:
+    opts = [f"{g[0].label}" + (f" 외 {len(g) - 1}개 (같은 양식)" if len(g) > 1 else "") for g in main_groups]
+    gi = st.radio("분석할 데이터", range(len(main_groups)), format_func=lambda i: opts[i], horizontal=True)
 else:
     gi = 0
-group = groups[gi]
+group = main_groups[gi]
+if ad_groups and main_groups is not groups:
+    st.caption(f"광고 보고서 {sum(len(g) for g in ad_groups)}개는 아래 '판매 + 광고 연결'에서 함께 씁니다.")
 
 labels = None
 if len(group) > 1:
@@ -159,16 +169,53 @@ if df.empty:
     st.warning("필터 결과가 없습니다.")
     st.stop()
 
+# ---------- 판매 + 광고 연결 ----------
+linked, link_sig = None, ""
+if ad_groups and main_groups is not groups:
+    st.subheader("판매 + 광고 연결")
+    if not (schema.period and schema.views and link.option_col(df_all)):
+        st.caption("연결하려면 판매 파일이 '옵션 ID'와 '조회'가 있는 옵션별 인사이트이고, 기간이 2개 이상이어야 합니다.")
+    elif st.toggle("광고 보고서 연결", value=True, key="aa_link_on"):
+        sig = tuple((s.file, s.sheet, len(s.df)) for g in ad_groups for s in g)
+        ads = ads_prepared(sig, ad_groups)
+        periods = [str(p) for p in pd.unique(df_all[schema.period])]
+        rng0 = link.default_ranges(periods, ads)
+        if not rng0:
+            st.warning("광고 보고서에서 날짜를 찾지 못했습니다.")
+        else:
+            if not all(link.month_of(p) for p in periods):
+                st.caption("판매 기간 이름에 'N월'이 없어 광고 기간을 마지막 날부터 30일씩으로 잡았습니다. 판매 파일 기간에 맞게 고쳐 주세요.")
+            rc = st.columns(len(periods))
+            rng = {}
+            for i, p in enumerate(periods):
+                v = rc[i].date_input(f"{p} ↔ 광고 기간", value=rng0[p], key=f"aa_rng{i}", format="YYYY-MM-DD")
+                if isinstance(v, (tuple, list)) and len(v) == 2:
+                    rng[p] = (v[0], v[1])
+            if len(rng) == len(periods):
+                linked = link.link(df_all, df, schema, ads, rng)
+                link_sig = str(sorted((k, str(v)) for k, v in rng.items()))
+            if linked is not None:
+                lt = linked.table.groupby("기간", sort=False)[["광고 노출", "광고 클릭", "광고비", "광고 매출"]].sum()
+                k = st.columns(4)
+                k[0].markdown(card("연결률 (광고 노출 기준)", f"{linked.match_imp:.0%}"), unsafe_allow_html=True)
+                for j, (pname, row) in enumerate(lt.iterrows()):
+                    if j < 3:
+                        roas = row["광고 매출"] / row["광고비"] if row["광고비"] else 0
+                        k[j + 1].markdown(card(f"{pname} 광고", f"노출 {row['광고 노출']:,.0f} · 광고비 {row['광고비'] / 10000:,.0f}만 · ROAS {roas:.0%}"),
+                                          unsafe_allow_html=True)
+                if linked.match_imp < 0.8:
+                    st.warning("광고 노출의 20% 이상이 판매 파일 옵션과 연결되지 않았습니다. 같은 계정·기간 파일인지 확인해 주세요.")
+
 # ---------- 2. 질문 ----------
 st.header("2. 무엇이 궁금한가요?")
-rule_qs = recipes.suggest(df, schema)
+rule_qs = recipes.suggest(df, schema, linked)
 valid = tuple(sorted({q["recipe"] for q in rule_qs}))
 top_table = None
 if schema.group and (schema.amount or schema.quantity):
     top_table = recipes.group_totals(df, schema).sort_values(schema.amount or schema.quantity, ascending=False)
 summary = profiler.ai_summary(df, profiler.profile(df, {x["name"]: x["role"] for x in cols}),
                               schema.format_label, [s.file for s in group], top_table)
-data_key = hashlib.md5(json.dumps(summary, ensure_ascii=False, default=str).encode()).hexdigest()
+data_key = hashlib.md5((json.dumps(summary, ensure_ascii=False, default=str) + link_sig).encode()).hexdigest()
 
 if st.session_state.get("aa_data_key") != data_key:
     st.session_state.update(aa_data_key=data_key, aa_questions=None, aa_results=None, aa_interp={}, aa_sent=[])
@@ -210,7 +257,7 @@ if st.button("분석하기", type="primary"):
     chosen = [q for q in st.session_state.aa_questions if q["on"]]
     res = []
     for q in chosen:
-        r = recipes.run(q["recipe"], df, schema, q.get("kind"))
+        r = recipes.run(q["recipe"], df, schema, q.get("kind"), linked=linked)
         r.question = q["question"]
         res.append(r)
     st.session_state.aa_results = res

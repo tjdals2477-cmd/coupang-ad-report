@@ -150,6 +150,25 @@ def _chart(r) -> bytes | None:
         ax.set_xlabel("매출 감소액을 원인별로 나눈 값")
         ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.16), ncol=3, frameon=False, fontsize=9)
         return _png(fig)
+    if r.key == "R7":
+        name = t.columns[0]
+        sn = short_names(t[name].tolist(), 20)
+        labels = [f"{sn[x]} · {v}" for x, v in zip(t[name], t["판정"])]
+        fig, ax = plt.subplots(figsize=(7.2, 0.45 * len(t) + 1.0))
+        y = np.arange(len(t))
+        neg, pos = np.zeros(len(t)), np.zeros(len(t))
+        for k, c, lab in (("광고 클릭 증감", C_MAIN, "광고 클릭"), ("자연 조회 증감", "#7CC4F2", "자연 조회")):
+            v = t[k].to_numpy(dtype=float)
+            ax.barh(y, v, left=np.where(v < 0, neg, pos), color=c, height=0.6, label=lab)
+            neg += np.minimum(v, 0)
+            pos += np.maximum(v, 0)
+        ax.set_yticks(y, labels, fontsize=8.5)
+        ax.invert_yaxis()
+        ax.axvline(0, color="#9AA9BC", lw=1)
+        ax.grid(axis="y", visible=False)
+        ax.set_xlabel("조회 변화 = 광고 클릭 변화 + 자연 조회 변화")
+        ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.16), ncol=2, frameon=False, fontsize=9)
+        return _png(fig)
     if r.key == "R6":
         rows = r.facts["rows"]
         name = list(rows[0].keys())[0]

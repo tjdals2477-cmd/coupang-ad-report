@@ -17,7 +17,9 @@ def same_layout(a: pd.DataFrame, b: pd.DataFrame, thr: float = 0.9) -> bool:
 
 def period_label(file: str) -> str:
     name = re.sub(r"\.(xlsx|xlsm|xls|csv|tsv|txt)$", "", file, flags=re.I)
-    return name.replace("인사이트", "").strip() or name
+    short = re.sub(r"\(상품별\)|비즈니스|인사이트|광고\s*보고서", "", name)
+    short = re.sub(r"\s+", " ", short).strip(" _-")
+    return short or name
 
 
 def group_sheets(sheets: list[Sheet]) -> list[list[Sheet]]:

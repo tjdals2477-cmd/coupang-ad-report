@@ -441,6 +441,109 @@ def r5_drop_cause(df: pd.DataFrame, s: Schema, n: int = 8) -> Result:
                   {"감소원인_분해": t[[c for c in keep + ["유입(노출)", "전환(상세페이지)", "객단가"] if c in t]]})
 
 
+# ---------- R7 판매+광고 연결: 매출 감소 원인 확정 ----------
+VERDICT_ACTION = {
+    "판매 중단·노출 제외": "품절·판매중지·노출 제외부터 확인",
+    "아이템위너 상실": "위너 판매자 가격·배송 확인 → 가격 조정 또는 로켓그로스로 위너 회복 (쿠팡 광고는 위너일 때만 노출)",
+    "광고 노출 감소": "캠페인 예산 소진·입찰가·광고 OFF 여부 확인, 핵심 키워드 입찰 복구",
+    "광고 클릭률 하락": "광고는 노출되는데 덜 눌림 → 썸네일·가격·리뷰 수 등 검색결과 경쟁력 점검",
+    "자연 검색 유입 감소": "검색 순위 점검: 상품명 키워드·리뷰 수·판매량 지수, 경쟁 상품 신규 진입 확인",
+    "상세페이지·가격(전환)": "썸네일·첫 화면·가격 비교·리뷰·옵션 구성 점검 (유입은 유지됨)",
+    "객단가·기타": "할인·쿠폰, 싼 옵션 쏠림 확인",
+}
+VERDICT_COLOR = {"광고 클릭": C_MAIN, "자연 조회": "#7CC4F2"}
+
+
+def _pct(a, b):
+    return (b / a - 1) if a else (np.nan if not b else np.inf)
+
+
+def r7_ads_cause(df: pd.DataFrame, s: Schema, n: int = 10, linked=None) -> Result:
+    q = f"매출이 줄어든 {s.group}의 원인은? (판매+광고 연결: 광고 노출 · 위너 · 자연 검색 · 상세페이지)"
+    if linked is None or linked.table.empty:
+        return _fail("R7", q, "판매 인사이트와 광고 보고서를 함께 올리고 '판매+광고 연결'을 켜 주세요.")
+    t = linked.table
+    periods = list(linked.ranges.keys())
+    a, b = periods[0], periods[-1]
+    A = t[t["기간"] == a].set_index(s.group)
+    B = t[t["기간"] == b].set_index(s.group)
+    rows = []
+    for name in A.index.union(B.index):
+        x = A.loc[name] if name in A.index else None
+        y = B.loc[name] if name in B.index else None
+        g = lambda r, c: float(r[c]) if r is not None and c in r and pd.notna(r[c]) else 0.0  # noqa: E731
+        R0, R1 = g(x, s.amount), g(y, s.amount)
+        if R0 <= 0 or R1 >= R0:
+            continue
+        V0, V1 = g(x, s.views), g(y, s.views)
+        C0, C1 = g(x, "광고 클릭"), g(y, "광고 클릭")
+        N0, N1 = g(x, "자연 조회"), g(y, "자연 조회")
+        I0, I1 = g(x, "광고 노출"), g(y, "광고 노출")
+        O0, O1 = g(x, s.orders), g(y, s.orders)
+        W0 = float(x["아이템위너"]) if x is not None and "아이템위너" in x and pd.notna(x["아이템위너"]) else np.nan
+        W1 = float(y["아이템위너"]) if y is not None and "아이템위너" in y and pd.notna(y["아이템위너"]) else np.nan
+        cvr0, cvr1 = (O0 / V0 if V0 else np.nan), (O1 / V1 if V1 else np.nan)
+        dv = V1 - V0
+        if V1 == 0:
+            v = "판매 중단·노출 제외"
+        elif pd.notna(W0) and pd.notna(W1) and W1 <= W0 - 10 and dv < 0:
+            v = "아이템위너 상실"
+        elif dv < 0 and V0 and dv / V0 <= -0.15:
+            dc, dn = C1 - C0, dv - (C1 - C0)   # 조회 변화 = 광고 클릭 변화 + 자연 조회 변화
+            if dc < dn:
+                v = "광고 노출 감소" if (I0 and I1 / I0 <= 0.8) else "광고 클릭률 하락"
+            else:
+                v = "자연 검색 유입 감소"
+        elif pd.notna(cvr0) and pd.notna(cvr1) and cvr1 <= cvr0 * 0.8:
+            v = "상세페이지·가격(전환)"
+        else:
+            v = "객단가·기타"
+        rows.append({s.group: name, "판정": v, "매출 증감": R1 - R0, "이전 매출": R0, "최근 매출": R1,
+                     "조회 증감": dv, "광고 클릭 증감": C1 - C0, "자연 조회 증감": dv - (C1 - C0),
+                     "참고": "광고 클릭>조회(추정 불확실)" if (C0 > V0 or C1 > V1) else "",
+                     "광고 노출 이전": I0, "광고 노출 최근": I1, "광고 노출 증감률": _pct(I0, I1),
+                     "이전 아이템위너": W0, "최근 아이템위너": W1, "이전 전환율": cvr0, "최근 전환율": cvr1,
+                     "이전 광고매출": g(x, "광고 매출"), "최근 광고매출": g(y, "광고 매출"),
+                     "이전 자연매출": g(x, "자연 매출"), "최근 자연매출": g(y, "자연 매출"),
+                     "이전 광고비": g(x, "광고비"), "최근 광고비": g(y, "광고비")})
+    if not rows:
+        return _fail("R7", q, "최근 기간에 매출이 줄어든 상품이 없어요.")
+    r = pd.DataFrame(rows).sort_values("매출 증감")
+    r["광고 노출 증감률"] = r["광고 노출 증감률"].replace([np.inf, -np.inf], np.nan)
+    top = r.head(n)
+    sn = short_names(top[s.group].tolist(), 22)
+    lab = [f"{sn[x]} · {v}" for x, v in zip(top[s.group], top["판정"])]
+    fig = go.Figure()
+    for k, c in (("광고 클릭 증감", "광고 클릭"), ("자연 조회 증감", "자연 조회")):
+        fig.add_trace(go.Bar(y=lab, x=top[k], name=c, orientation="h", marker=dict(color=VERDICT_COLOR[c], cornerradius=6),
+                             hovertemplate=f"{c} 변화: %{{x:+,.0f}}<extra></extra>"))
+    _layout(fig, 120 + 44 * len(top), showlegend=True, barmode="relative", legend=dict(orientation="h", y=1.08))
+    fig.update_yaxes(categoryorder="array", categoryarray=lab[::-1])
+    fig.update_xaxes(title="조회(상세페이지 방문) 변화 = 광고 클릭 변화 + 자연 조회 변화")
+    cnt = r["판정"].value_counts()
+    by = r.groupby("판정")["매출 증감"].sum().sort_values()
+    tot = r["매출 증감"].sum()
+    summary = [f"매출이 줄어든 {len(r)}개, 합계 {fmt(-tot, 'amount')} 감소 · 연결률 광고 노출 {linked.match_imp:.0%}",
+               "감소액 기준 원인: " + ", ".join(f"{k} {v / tot:.0%}" for k, v in by.items() if tot) ]
+    f0 = top.iloc[0]
+    summary.append(f"가장 많이 준 {f0[s.group]}: {f0['판정']} (광고 클릭 {f0['광고 클릭 증감']:+,.0f}, 자연 조회 {f0['자연 조회 증감']:+,.0f})")
+    acts = [f"{k}: {VERDICT_ACTION[k]}" for k in by.index[:3]]
+    keep = [s.group, "판정", "참고", "매출 증감", "조회 증감", "광고 클릭 증감", "자연 조회 증감", "광고 노출 증감률",
+            "이전 아이템위너", "최근 아이템위너", "이전 전환율", "최근 전환율", "이전 광고매출", "최근 광고매출",
+            "이전 자연매출", "최근 자연매출", "이전 광고비", "최근 광고비"]
+    rng = {k: f"{v[0]:%m/%d}~{v[1]:%m/%d}" for k, v in linked.ranges.items()}
+    facts = {"periods": rng, "match_ad_impressions": round(linked.match_imp, 3), "dropped_products": int(len(r)),
+             "total_drop": float(tot), "drop_by_verdict": {k: float(v) for k, v in by.items()},
+             "verdict_counts": {k: int(v) for k, v in cnt.items()},
+             "rule": "조회=광고 클릭+자연 조회. 위너 -10%p↑=위너 상실, 조회 -15%↑ 중 광고 노출 -30%↑이고 광고 클릭 감소가 절반 이상=광고 노출 감소, 그 외=자연 검색 감소, 조회 유지+전환율 -20%↑=상세페이지",
+             "top": top[keep].round(4).to_dict(orient="records")}
+    caution = (f"광고 기간: {', '.join(f'{k} {v}' for k, v in rng.items())} — 판매 파일 기간과 같아야 정확합니다. "
+               "광고 클릭이 모두 상세페이지 조회로 잡힌다고 가정했습니다. 광고 매출은 14일 기준이라 자연 매출이 조금 작게 보일 수 있습니다.")
+    full = r[keep]
+    return Result("R7", q, f"판매+광고 연결 — {a} vs {b}", fig, top[keep], facts, [x for x in summary if x], acts, caution,
+                  {"판매광고_원인판정": full, "상품x기간_연결표": linked.table})
+
+
 # ---------- R6 순위 이동 ----------
 def r6_rankshift(df: pd.DataFrame, s: Schema, n: int = 5) -> Result:
     q = f"판매량 순위와 매출 순위가 다른 {s.group}은(는)? 왜 다른가?"
@@ -489,26 +592,32 @@ CATALOG = {
     "R3": dict(label="포지션 4칸", chart="산점도", fn=r3_position, kinds=False),
     "R4": dict(label="기간 비교", chart="아령 차트", fn=r4_period, kinds=True),
     "R5": dict(label="매출 감소 원인", chart="원인별 막대", fn=r5_drop_cause, kinds=False),
+    "R7": dict(label="판매+광고 원인 확정", chart="유입 분해 막대", fn=r7_ads_cause, kinds=False),
     "R6": dict(label="순위 이동", chart="슬로프 차트", fn=r6_rankshift, kinds=False),
 }
 
 
-def run(key: str, df: pd.DataFrame, s: Schema, kind: str | None = None, n: int | None = None) -> Result:
+def run(key: str, df: pd.DataFrame, s: Schema, kind: str | None = None, n: int | None = None, linked=None) -> Result:
     meta = CATALOG[key]
     kw = {}
     if meta["kinds"] and kind:
         kw["kind"] = kind
     if n and key in ("R1", "R2"):
         kw["n"] = n
+    if key == "R7":
+        kw["linked"] = linked
     try:
         return meta["fn"](df, s, **kw)
     except Exception as e:  # 계산 실패는 화면에 이유만
         return _fail(key, meta["label"], f"계산 중 오류: {e}")
 
 
-def suggest(df: pd.DataFrame, s: Schema) -> list[dict]:
+def suggest(df: pd.DataFrame, s: Schema, linked=None) -> list[dict]:
     """규칙 기반 질문 후보 (AI가 없을 때 그대로 사용, 있을 때는 AI 후보와 비교 검증용)."""
     out = []
+    if linked is not None and not linked.table.empty:
+        out.append(dict(recipe="R7", kind=None, question="매출이 줄어든 상품, 광고 노출·위너·자연 검색·상세페이지 중 무엇 때문?",
+                        reason="판매와 광고를 옵션 ID로 연결해 원인을 판정합니다."))
     if s.group and s.amount:
         out.append(dict(recipe="R1", kind="amount", question=f"매출 TOP5 {s.group}은(는)?", reason="매출 상위를 먼저 봅니다."))
     if s.group and s.quantity:
@@ -532,7 +641,7 @@ def suggest(df: pd.DataFrame, s: Schema) -> list[dict]:
     return out
 
 
-KEYWORDS = [("R5", r"원인|이유|왜.*(줄|감소|떨어)|노출|상세|전환"), ("R4", r"늘|줄|지난|전월|비교|변화|증감|기간"), ("R6", r"순위.*(다른|차이)|왜.*순위"),
+KEYWORDS = [("R7", r"광고"), ("R5", r"원인|이유|왜.*(줄|감소|떨어)|노출|상세|전환"), ("R4", r"늘|줄|지난|전월|비교|변화|증감|기간"), ("R6", r"순위.*(다른|차이)|왜.*순위"),
             ("R2", r"쏠|몰|분포|고르|옵션|박스"), ("R3", r"포지션|단가|비싸|싸게|4칸|산점"),
             ("R1", r"top|탑|순위|많이|상위|1등|베스트")]
 

@@ -92,3 +92,38 @@ def test_pdf(data):
            [("R5", None), ("R1", "amount"), ("R2", "quantity"), ("R3", None), ("R4", "quantity"), ("R6", None)]]
     b = export_pdf.build(res, {}, dict(format=s.format_label, files=["a", "b"], rows=len(day), filter=""))
     assert b[:5] == b"%PDF-" and len(b) > 50_000
+
+
+MONTHLY = ["안트_10월 비즈니스 인사이트(상품별).xlsx", "안트_11월 비즈니스 인사이트(상품별).xlsx",
+           "안트_10월 광고보고서.xlsx", "안트_11월 광고보고서.xlsx"]
+
+
+@pytest.mark.skipif(not all((DL / f).exists() for f in MONTHLY), reason="월별 샘플 없음")
+def test_sales_ads_link():
+    from analyzer import export_pdf, link
+    sheets = []
+    for f in MONTHLY:
+        sheets += loader.load(f, (DL / f).read_bytes())
+    groups = combine.group_sheets(sheets)
+    ad_g = [g for g in groups if link.is_ads(g[0].df)]
+    sales_g = [g for g in groups if not link.is_ads(g[0].df)]
+    assert len(ad_g) == 1 and len(sales_g) == 1
+    sales, period = combine.stack(sales_g[0], ["10월", "11월"])
+    cols = formats.apply_known_roles(sales, profiler.profile(sales))
+    s = formats.build_schema(sales, cols, period)
+    ads = link.prepare_ads(combine.stack(ad_g[0])[0])
+    rng = link.default_ranges(["10월", "11월"], ads)
+    assert str(rng["10월"][0]) == "2026-10-01" and str(rng["11월"][1]) == "2026-11-30"
+    day = sales[sales["상품명"].astype(str).str.contains("데이온")]
+    L = link.link(sales, day, s, ads, rng)
+    assert L.match_imp > 0.99
+    r = recipes.run("R7", day, s, linked=L)
+    assert r.ok
+    top = r.facts["top"][0]
+    assert top["상품명"] == "데이온 LED 할로겐 MR16 8W 12V" and top["판정"] == "아이템위너 상실"
+    row = next(x for x in r.facts["top"] if "WIFI" in x["상품명"])
+    assert row["판정"] == "광고 노출 감소"
+    for x in r.facts["top"]:  # 조회 변화 = 광고 클릭 변화 + 자연 조회 변화
+        assert abs(x["광고 클릭 증감"] + x["자연 조회 증감"] - x["조회 증감"]) < 1e-6
+    b = export_pdf.build([r], {}, dict(format=s.format_label, files=MONTHLY, rows=len(day), filter=""))
+    assert b[:5] == b"%PDF-"
