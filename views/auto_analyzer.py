@@ -27,6 +27,11 @@ table.dg td{padding:9px 10px;border-top:1px solid #E6F1FA;vertical-align:top;wor
 table.dg td.nm{font-weight:600;color:#1E3A52;min-width:150px}
 table.dg td.mo{white-space:nowrap}
 table.dg .more div{color:#4F6A82;font-size:12.5px}
+table.dg td.ids{min-width:190px}
+table.dg td.ids div{font-family:Consolas,"D2Coding",monospace;font-size:12.5px;color:#1E5F92;white-space:nowrap}
+table.dg td.ids .lb{display:inline-block;min-width:52px;font-family:inherit;font-size:11px;color:#6A8299}
+table.dg td.ids div.on{font-family:inherit;font-size:11.5px;color:#6A8299;white-space:normal;padding-left:52px;margin-bottom:2px}
+table.dg td.more{min-width:190px}
 .bdg{display:inline-block;border-radius:999px;padding:2px 10px;font-weight:700;font-size:12.5px;white-space:nowrap}
 .card,.sum,.act,.cau{word-break:keep-all;overflow-wrap:anywhere}
 .sum{background:#EEF7FE;border-radius:18px;padding:14px 18px;line-height:1.75}
@@ -85,12 +90,28 @@ BADGE = {"판매 중단": ("#F1EFE8", "#444441"), "아이템위너": ("#FAECE7",
 def diag_html(d: pd.DataFrame) -> str:
     from html import escape
     name = d.columns[0]
-    head = "".join(f"<th>{c}</th>" for c in ["상품", "판정", "매출 변화", "핵심 근거", "함께 볼 숫자", "할 일"])
+    has_id = "쿠팡 검색 ID" in d.columns
+    head = "".join(f"<th>{c}</th>" for c in ["상품"] + (["쿠팡 검색 ID"] if has_id else []) +
+                   ["판정", "매출 변화", "핵심 근거", "함께 볼 숫자", "할 일"])
     rows = []
     for _, x in d.iterrows():
         bg, fg = next((v for k, v in BADGE.items() if k in x["판정"]), ("#F1EFE8", "#444441"))
         more = "".join(f"<div>· {escape(m)}</div>" for m in str(x["함께 볼 숫자"]).split(" · ") if m)
-        rows.append(f'<tr><td class="nm">{escape(str(x[name]))}</td>'
+        idc = ""
+        if has_id:
+            lines = []
+            for m in str(x["쿠팡 검색 ID"]).split(" · "):
+                if m.startswith("등록상품 "):
+                    lines += [f'<div><span class="lb">등록상품</span> {escape(v)}</div>' for v in m[5:].split(", ")]
+                elif m.startswith("옵션 "):
+                    oid, _, on = m[3:].partition(" (")
+                    lines.append(f'<div><span class="lb">옵션</span> {escape(oid)}</div>')
+                    if on:
+                        lines.append(f'<div class="on">{escape(on.rstrip(")"))}</div>')
+                else:
+                    lines.append(f"<div>{escape(m)}</div>")
+            idc = '<td class="ids">' + "".join(lines) + "</td>"
+        rows.append(f'<tr><td class="nm">{escape(str(x[name]))}</td>{idc}'
                     f'<td><span class="bdg" style="background:{bg};color:{fg}">{escape(x["판정"])}</span></td>'
                     f'<td class="mo">{escape(x["매출 변화"])}</td><td><b>{escape(x["핵심 근거"])}</b></td>'
                     f'<td class="more">{more}</td><td>{escape(x["할 일"])}</td></tr>')

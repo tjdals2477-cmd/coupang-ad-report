@@ -86,6 +86,64 @@ def short_names(names: list[str], width: int = 20) -> dict[str, str]:
     return out
 
 
+def _idcol(df: pd.DataFrame, keys: tuple[str, ...]) -> str | None:
+    return next((c for c in df.columns if str(c).replace(" ", "").lower() in keys), None)
+
+
+def _idstr(v) -> str:
+    try:
+        return str(int(float(v)))
+    except (TypeError, ValueError):
+        return str(v)
+
+
+def id_map(df: pd.DataFrame, s: Schema) -> dict:
+    """상품별 쿠팡 검색용 ID. 주요 옵션 = 매출이 가장 많이 줄어든 옵션(기간 비교) 또는 가장 많이 판 옵션."""
+    pc = _idcol(df, ("등록상품id", "노출상품id", "상품id"))
+    oc = _idcol(df, ("옵션id",))
+    if not s.group or not (pc or oc):
+        return {}
+    out = {}
+    val = s.amount or s.quantity
+    for name, d in df.groupby(s.group, dropna=True):
+        pl = list(dict.fromkeys(_idstr(x) for x in d[pc].dropna())) if pc else []
+        m = {"pid": ", ".join(pl[:4]) + (f" 외 {len(pl) - 4}개" if len(pl) > 4 else ""), "oid": "", "oname": ""}
+        if oc and val:
+            keys = [oc] + ([s.item] if s.item else [])
+            if s.period and d[s.period].nunique() >= 2:
+                per = list(pd.unique(df[s.period]))
+                pv = d.pivot_table(index=keys, columns=s.period, values=val, aggfunc="sum", fill_value=0)
+                pv = pv.reindex(columns=[x for x in per if x in pv.columns])
+                diff = pv.iloc[:, -1] - pv.iloc[:, 0]
+                k = diff.idxmin() if diff.min() < 0 else pv.sum(axis=1).idxmax()
+            else:
+                k = d.groupby(keys)[val].sum().idxmax()
+            k = k if isinstance(k, tuple) else (k,)
+            m["oid"] = _idstr(k[0])
+            m["oname"] = str(k[1]) if len(k) > 1 else ""
+        out[name] = m
+    return out
+
+
+def id_line(ids: dict, name) -> str:
+    """차트 호버 맨 윗줄."""
+    m = ids.get(name)
+    if not m:
+        return ""
+    parts = ([f"등록상품ID {m['pid']}"] if m["pid"] else []) + ([f"옵션ID {m['oid']}"] if m["oid"] else [])
+    return "<b>" + " · ".join(parts) + "</b><br>" if parts else ""
+
+
+def id_cell(ids: dict, name) -> str:
+    """진단표 칸: 등록상품 / 주요 옵션(옵션명)."""
+    m = ids.get(name)
+    if not m:
+        return "-"
+    on = m["oname"].split(",", 1)[-1].strip()[:22] if m["oname"] else ""
+    return " · ".join(x for x in [f"등록상품 {m['pid']}" if m["pid"] else "",
+                                  f"옵션 {m['oid']}" + (f" ({on})" if on else "") if m["oid"] else ""] if x)
+
+
 def group_totals(df: pd.DataFrame, s: Schema) -> pd.DataFrame:
     cols = [c for c in {s.amount, s.quantity, s.views, s.orders} if c]
     g = df.groupby(s.group, dropna=True)[cols].sum(numeric_only=True)
@@ -126,9 +184,10 @@ def r1_top(df: pd.DataFrame, s: Schema, kind: str = "amount", n: int = 5) -> Res
     top["전체 대비"] = top[col] / total if total else 0
     other = [c for c in (s.amount, s.quantity) if c and c != col]
     sn = short_names(top[s.group].tolist(), 26)
+    ids = id_map(df, s)
     fig = go.Figure(go.Bar(x=top[col], y=[sn[x] for x in top[s.group]], orientation="h", marker=dict(color=C_MAIN, cornerradius=8),
                            text=[fmt(v, kind) for v in top[col]], textposition="outside",
-                           hovertext=top[s.group], hovertemplate="%{hovertext}<br>%{x:,.0f}<extra></extra>"))
+                           hovertext=[id_line(ids, x) + str(x) for x in top[s.group]], hovertemplate="%{hovertext}<br>%{x:,.0f}<extra></extra>"))
     _layout(fig, 70 + 48 * len(top))
     fig.update_yaxes(autorange="reversed")
     fig.update_xaxes(range=[0, top[col].max() * 1.25])
@@ -172,6 +231,9 @@ def r2_spread(df: pd.DataFrame, s: Schema, kind: str = "quantity", n: int = 5) -
     tot = items.groupby(s.group)[col].sum().sort_values(ascending=False)
     groups = tot.head(n).index.tolist()
     sn = short_names(groups, 22)
+    ids = id_map(df, s)
+    oc = _idcol(df, ("옵션id",))
+    oid = df.dropna(subset=[oc]).groupby([s.group, s.item])[oc].first().map(_idstr).to_dict() if oc else {}
     rows, stats, fig = [], [], go.Figure()
     color = {"주력": C_GOOD, "보통": C_MID, "점검": C_BAD, "단품": C_MID}
     for rank, gname in enumerate(groups, 1):
@@ -195,7 +257,8 @@ def r2_spread(df: pd.DataFrame, s: Schema, kind: str = "quantity", n: int = 5) -
         gr = [r for r in rows if r[s.group] == gname]
         fig.add_trace(go.Scatter(x=[r[col] for r in gr], y=[label] * len(gr), mode="markers",
                                  marker=dict(size=10, color=[color[r["등급"]] for r in gr], line=dict(color="white", width=1)),
-                                 hovertext=[f"{r[s.item]}<br>{r[col]:,.0f} · {r['등급']}" for r in gr],
+                                 hovertext=[(f"<b>옵션ID {oid[(gname, r[s.item])]}</b> · 등록상품ID {ids.get(gname, {}).get('pid', '')}<br>"
+                                             if (gname, r[s.item]) in oid else "") + f"{r[s.item]}<br>{r[col]:,.0f} · {r['등급']}" for r in gr],
                                  hoverinfo="text"))
     _layout(fig, 90 + 70 * len(groups))
     fig.update_yaxes(categoryorder="array", categoryarray=[sn[g] for g in groups][::-1])
@@ -246,13 +309,14 @@ def r3_position(df: pd.DataFrame, s: Schema) -> Result:
     mq, mp = g[s.quantity].median(), g["개당 매출"].median()
     g["구역"] = [QUAD[(a >= mq, b >= mp)] for a, b in zip(g[s.quantity], g["개당 매출"])]
     total = g[s.amount].sum()
+    ids = id_map(df, s)
     fig = go.Figure()
     for qn in QUAD.values():
         d = g[g["구역"] == qn]
         fig.add_trace(go.Scatter(x=d[s.quantity], y=d["개당 매출"], mode="markers", name=qn,
                                  marker=dict(size=np.clip(np.sqrt(d[s.amount] / total) * 120, 7, 40),
                                              color=QUAD_COLOR[qn[0]], opacity=0.8, line=dict(color="white", width=1)),
-                                 hovertext=d[s.group], hovertemplate="%{hovertext}<br>판매량 %{x:,.0f} · 개당 %{y:,.0f}원<extra></extra>"))
+                                 hovertext=[id_line(ids, x) + str(x) for x in d[s.group]], hovertemplate="%{hovertext}<br>판매량 %{x:,.0f} · 개당 %{y:,.0f}원<extra></extra>"))
     fig.add_vline(x=mq, line_dash="dash", line_color=C_MID)
     fig.add_hline(y=mp, line_dash="dash", line_color=C_MID)
     _layout(fig, 480, showlegend=True, legend=dict(orientation="h", y=-0.18))
@@ -314,10 +378,12 @@ def r4_period(df: pd.DataFrame, s: Schema, kind: str = "quantity", n: int = 15) 
                                  line=dict(color="#BDEBDF" if up else "#FAD3CA", width=5), hoverinfo="skip",
                                  showlegend=False))
     lab = [sn[x] for x in top[s.group]]
+    ids = id_map(df, s)
+    cd = [id_line(ids, x) + str(x) for x in top[s.group]]
     fig.add_trace(go.Scatter(x=top["이전"], y=lab, mode="markers", name=str(a), marker=dict(size=11, color=C_LIGHT),
-                             hovertemplate=f"{a}: %{{x:,.0f}}<extra></extra>"))
+                             customdata=cd, hovertemplate=f"%{{customdata}}<br>{a}: %{{x:,.0f}}<extra></extra>"))
     fig.add_trace(go.Scatter(x=top["최근"], y=lab, mode="markers", name=str(b), marker=dict(size=11, color=C_MAIN),
-                             hovertemplate=f"{b}: %{{x:,.0f}}<extra></extra>"))
+                             customdata=cd, hovertemplate=f"%{{customdata}}<br>{b}: %{{x:,.0f}}<extra></extra>"))
     _layout(fig, 90 + 34 * len(top), showlegend=True, legend=dict(orientation="h", y=1.06))
     fig.update_yaxes(categoryorder="array", categoryarray=lab[::-1])
     counts = p["상태"].value_counts().to_dict()
@@ -426,10 +492,12 @@ def r5_drop_cause(df: pd.DataFrame, s: Schema, n: int = 8) -> Result:
     top = t.head(n)
     sn = short_names(top[s.group].tolist(), 24)
     lab = [sn[x] for x in top[s.group]]
+    ids = id_map(df, s)
+    cd = [id_line(ids, x) + str(x) for x in top[s.group]]
     fig = go.Figure()
     for k in ("유입(노출)", "전환(상세페이지)", "객단가"):
         fig.add_trace(go.Bar(y=lab, x=top[k], name=k, orientation="h", marker=dict(color=CAUSE_COLOR[k], cornerradius=6),
-                             hovertemplate=f"{k}: %{{x:,.0f}}원<extra></extra>"))
+                             customdata=cd, hovertemplate=f"%{{customdata}}<br>{k}: %{{x:,.0f}}원<extra></extra>"))
     _layout(fig, 110 + 42 * len(top), showlegend=True, barmode="relative", legend=dict(orientation="h", y=1.08))
     fig.update_yaxes(categoryorder="array", categoryarray=lab[::-1])
     fig.update_xaxes(title="매출 감소액을 원인별로 나눈 값(원)")
@@ -475,7 +543,7 @@ def r5_drop_cause(df: pd.DataFrame, s: Schema, n: int = 8) -> Result:
         if x["신호"]:
             more.append(x["신호"])
         act = CAUSE_ACTION["아이템위너"] if "아이템위너" in x["신호"] else CAUSE_ACTION.get(c, "숫자를 직접 확인")
-        drows.append({s.group: x[s.group], "판정": c, "매출 변화": _chg(x["이전 매출"], x["최근 매출"]),
+        drows.append({s.group: x[s.group], "쿠팡 검색 ID": id_cell(ids, x[s.group]), "판정": c, "매출 변화": _chg(x["이전 매출"], x["최근 매출"]),
                       "핵심 근거": why, "함께 볼 숫자": " · ".join(more), "할 일": act})
     diag = pd.DataFrame(drows)
     return Result("R5", q, f"매출 감소 원인 — {a} vs {b}", fig, top[keep], facts, [x for x in summary if x], acts, caution,
@@ -555,10 +623,12 @@ def r7_ads_cause(df: pd.DataFrame, s: Schema, n: int = 10, linked=None) -> Resul
     top = r.head(n)
     sn = short_names(top[s.group].tolist(), 22)
     lab = [f"{sn[x]} · {v}" for x, v in zip(top[s.group], top["판정"])]
+    ids = id_map(df, s)
+    cd = [id_line(ids, x) + f"{x} · {v}" for x, v in zip(top[s.group], top["판정"])]
     fig = go.Figure()
     for k, c in (("광고 클릭 증감", "광고 클릭"), ("자연 조회 증감", "자연 조회")):
         fig.add_trace(go.Bar(y=lab, x=top[k], name=c, orientation="h", marker=dict(color=VERDICT_COLOR[c], cornerradius=6),
-                             hovertemplate=f"{c} 변화: %{{x:+,.0f}}<extra></extra>"))
+                             customdata=cd, hovertemplate=f"%{{customdata}}<br>{c} 변화: %{{x:+,.0f}}<extra></extra>"))
     _layout(fig, 120 + 44 * len(top), showlegend=True, barmode="relative", legend=dict(orientation="h", y=1.08))
     fig.update_yaxes(categoryorder="array", categoryarray=lab[::-1])
     fig.update_xaxes(title="조회(상세페이지 방문) 변화 = 광고 클릭 변화 + 자연 조회 변화")
@@ -613,7 +683,7 @@ def r7_ads_cause(df: pd.DataFrame, s: Schema, n: int = 10, linked=None) -> Resul
             act = f"전환율 {cvr:.1%}로 낮음 → 상세페이지 먼저 개선 후 광고 복구"
         elif v == "자연 검색 유입 감소" and not (x["이전 광고비"] or x["최근 광고비"]) and pd.notna(cvr) and cvr >= 0.1:
             act = f"광고 안 하는데 전환율 {cvr:.0%}로 높음 → 소액 광고 시험 1순위"
-        drows.append({s.group: x[s.group], "판정": v, "매출 변화": _chg(x["이전 매출"], x["최근 매출"]),
+        drows.append({s.group: x[s.group], "쿠팡 검색 ID": id_cell(ids, x[s.group]), "판정": v, "매출 변화": _chg(x["이전 매출"], x["최근 매출"]),
                       "핵심 근거": why, "함께 볼 숫자": " · ".join(more), "할 일": act})
     diag = pd.DataFrame(drows)
     return Result("R7", q, f"판매+광고 연결 — {a} vs {b}", fig, top[keep], facts, [x for x in summary if x], acts, caution,
@@ -631,13 +701,15 @@ def r6_rankshift(df: pd.DataFrame, s: Schema, n: int = 5) -> Result:
     sel = g[(g["판매량 순위"] <= n) | (g["매출 순위"] <= n)].sort_values("매출 순위").copy()
     sel["순위 변화"] = sel["판매량 순위"] - sel["매출 순위"]
     sn = short_names(sel[s.group].tolist(), 22)
+    ids = id_map(df, s)
     cap = n + 1
     fig = go.Figure()
     for _, r in sel.iterrows():
         y0, y1 = min(r["판매량 순위"], cap), min(r["매출 순위"], cap)
         c = C_GOOD if y1 < y0 else C_BAD if y1 > y0 else C_LIGHT
         fig.add_trace(go.Scatter(x=[0, 1], y=[y0, y1], mode="lines+markers", line=dict(color=c, width=3),
-                                 marker=dict(size=10, color=c), hoverinfo="skip"))
+                                 marker=dict(size=10, color=c), hoverinfo="text",
+                                 hovertext=[id_line(ids, r[s.group]) + f"{r[s.group]}<br>판매량 {r['판매량 순위']}위 → 매출 {r['매출 순위']}위"] * 2))
         fig.add_annotation(x=0, y=y0, text=f"{sn[r[s.group]]} {r['판매량 순위']}위", xanchor="right", showarrow=False, xshift=-8)
         fig.add_annotation(x=1, y=y1, text=f"{r['매출 순위']}위 {sn[r[s.group]]} ({r['개당 매출']:,.0f}원)",
                            xanchor="left", showarrow=False, xshift=8)
