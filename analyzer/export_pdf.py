@@ -319,6 +319,22 @@ def build(results, interp: dict, meta: dict) -> bytes:
             pdf.set_text_color(*SUB)
             pdf.multi_cell(0, 4.6, f"주의: {cau}", new_x="LMARGIN", new_y="NEXT")
             pdf.ln(2)
+        diag = getattr(r, "diag", None)
+        if diag is not None and not diag.empty:
+            tab = diag.head(10).copy()
+            tab["함께 볼 숫자"] = tab["함께 볼 숫자"].str.replace(" · ", chr(10))
+            cols = list(tab.columns)
+            pdf.set_font("ko", size=9.5)
+            pdf.set_text_color(*INK)
+            pdf.cell(0, 6, "품목별 진단표", new_x="LMARGIN", new_y="NEXT")
+            pdf.set_font("ko", size=7)
+            with pdf.table(col_widths=[30, 20, 26, 30, 42, 38], text_align="LEFT", headings_style=_heading_style(),
+                           line_height=3.9, borders_layout="HORIZONTAL_LINES", cell_fill_color=(250, 253, 255),
+                           cell_fill_mode="ROWS") as table:
+                table.row(["상품", "판정", "매출 변화", "핵심 근거", "함께 볼 숫자", "할 일"])
+                for _, row in tab.iterrows():
+                    table.row([str(row[c]).replace(chr(0x2212), "-") for c in cols])
+            continue
         tab = r.table.head(12)
         cols = list(tab.columns)[:7]
         if len(tab) and cols:

@@ -31,6 +31,23 @@ class Result:
     caution: str = ""
     sheets: dict[str, pd.DataFrame] = field(default_factory=dict)
     ok: bool = True
+    diag: pd.DataFrame | None = None   # 품목별 진단표 (상품 · 판정 · 매출 변화 · 핵심 근거 · 함께 볼 숫자 · 할 일)
+
+
+def _man(x: float) -> str:
+    if pd.isna(x):
+        return "-"
+    return f"{x / 10000:,.0f}만" if abs(x) >= 10000 else f"{x:,.0f}원"
+
+
+def _chg(a: float, b: float) -> str:
+    return f"{_man(a)} → {_man(b)} ({'+' if b >= a else '−'}{_man(abs(b - a))})"
+
+
+def _pp(a, b, pct=True) -> str:
+    if pd.isna(a) or pd.isna(b):
+        return ""
+    return f"{a:.1%}→{b:.1%}" if pct else f"{a:.0f}→{b:.0f}%"
 
 
 # ---------- 공통 ----------
@@ -437,8 +454,33 @@ def r5_drop_cause(df: pd.DataFrame, s: Schema, n: int = 8) -> Result:
              "top": top[keep].round(4).to_dict(orient="records")}
     caution = ("'조회'는 상세페이지 방문 수라 검색 노출수 자체는 아닙니다. 노출 문제로 보이면 광고 보고서의 노출수로 한 번 더 확인하세요."
                + (" 조회가 30 미만인 상품은 전환율이 크게 흔들립니다." if (top["이전 조회"] < 30).any() else ""))
+    drows = []
+    for _, x in top.iterrows():
+        c = x["주원인"]
+        if c == "판매 중단":
+            why = "최근 조회 0"
+        elif c == "유입(노출)":
+            why = f"조회 {x['이전 조회']:,.0f}→{x['최근 조회']:,.0f}" + (f" ({x['조회 증감률']:+.0%})" if pd.notna(x["조회 증감률"]) else "")
+        elif c == "전환(상세페이지)":
+            why = f"구매전환율 {_pp(x['이전 전환율'], x['최근 전환율'])}"
+        elif c == "객단가":
+            why = f"주문당 매출 {_man(x['이전 주문당 매출'])}→{_man(x['최근 주문당 매출'])}"
+        else:
+            why = "이전 주문이 없어 비교 어려움"
+        more = [f"조회 {x['이전 조회']:,.0f}→{x['최근 조회']:,.0f}"]
+        if _pp(x["이전 전환율"], x["최근 전환율"]):
+            more.append(f"전환율 {_pp(x['이전 전환율'], x['최근 전환율'])}")
+        if "이전 아이템위너" in x and _pp(x.get("이전 아이템위너"), x.get("최근 아이템위너"), False) and "아이템위너" not in x["신호"]:
+            more.append(f"위너 {_pp(x['이전 아이템위너'], x['최근 아이템위너'], False)}")
+        if x["신호"]:
+            more.append(x["신호"])
+        act = CAUSE_ACTION["아이템위너"] if "아이템위너" in x["신호"] else CAUSE_ACTION.get(c, "숫자를 직접 확인")
+        drows.append({s.group: x[s.group], "판정": c, "매출 변화": _chg(x["이전 매출"], x["최근 매출"]),
+                      "핵심 근거": why, "함께 볼 숫자": " · ".join(more), "할 일": act})
+    diag = pd.DataFrame(drows)
     return Result("R5", q, f"매출 감소 원인 — {a} vs {b}", fig, top[keep], facts, [x for x in summary if x], acts, caution,
-                  {"감소원인_분해": t[[c for c in keep + ["유입(노출)", "전환(상세페이지)", "객단가"] if c in t]]})
+                  {"감소원인_분해": t[[c for c in keep + ["유입(노출)", "전환(상세페이지)", "객단가"] if c in t]], "품목별_진단": diag},
+                  diag=diag)
 
 
 # ---------- R7 판매+광고 연결: 매출 감소 원인 확정 ----------
@@ -528,7 +570,7 @@ def r7_ads_cause(df: pd.DataFrame, s: Schema, n: int = 10, linked=None) -> Resul
     f0 = top.iloc[0]
     summary.append(f"가장 많이 준 {f0[s.group]}: {f0['판정']} (광고 클릭 {f0['광고 클릭 증감']:+,.0f}, 자연 조회 {f0['자연 조회 증감']:+,.0f})")
     acts = [f"{k}: {VERDICT_ACTION[k]}" for k in by.index[:3]]
-    keep = [s.group, "판정", "참고", "매출 증감", "조회 증감", "광고 클릭 증감", "자연 조회 증감", "광고 노출 증감률",
+    keep = [s.group, "판정", "참고", "매출 증감", "이전 매출", "최근 매출", "조회 증감", "광고 클릭 증감", "자연 조회 증감", "광고 노출 증감률",
             "이전 아이템위너", "최근 아이템위너", "이전 전환율", "최근 전환율", "이전 광고매출", "최근 광고매출",
             "이전 자연매출", "최근 자연매출", "이전 광고비", "최근 광고비"]
     rng = {k: f"{v[0]:%m/%d}~{v[1]:%m/%d}" for k, v in linked.ranges.items()}
@@ -540,8 +582,42 @@ def r7_ads_cause(df: pd.DataFrame, s: Schema, n: int = 10, linked=None) -> Resul
     caution = (f"광고 기간: {', '.join(f'{k} {v}' for k, v in rng.items())} — 판매 파일 기간과 같아야 정확합니다. "
                "광고 클릭이 모두 상세페이지 조회로 잡힌다고 가정했습니다. 광고 매출은 14일 기준이라 자연 매출이 조금 작게 보일 수 있습니다.")
     full = r[keep]
+    drows = []
+    for _, x in top.iterrows():
+        v, dc, dn = x["판정"], x["광고 클릭 증감"], x["자연 조회 증감"]
+        imp = f"광고 노출 {x['광고 노출 증감률']:+.0%}" if pd.notna(x["광고 노출 증감률"]) else ""
+        cv0, cv1 = x["이전 전환율"], x["최근 전환율"]
+        why = {"판매 중단·노출 제외": "최근 조회 0",
+               "아이템위너 상실": f"아이템위너 {_pp(x['이전 아이템위너'], x['최근 아이템위너'], False)}",
+               "광고 노출 감소": f"광고 클릭 {dc:+,.0f} (자연 {dn:+,.0f})" + (f" · {imp}" if imp else ""),
+               "광고 클릭률 하락": f"광고 노출 유지, 광고 클릭 {dc:+,.0f}",
+               "자연 검색 유입 감소": f"자연 조회 {dn:+,.0f} (광고 {dc:+,.0f})",
+               "상세페이지·가격(전환)": f"구매전환율 {_pp(cv0, cv1)} (조회 {x['조회 증감']:+,.0f})",
+               }.get(v, "조회·전환 유지 → 주문당 매출 감소")
+        more = [f"조회 {x['조회 증감']:+,.0f} = 광고 {dc:+,.0f} + 자연 {dn:+,.0f}"]
+        if _pp(x["이전 아이템위너"], x["최근 아이템위너"], False) and v != "아이템위너 상실":
+            more.append(f"위너 {_pp(x['이전 아이템위너'], x['최근 아이템위너'], False)}")
+        if _pp(cv0, cv1) and v != "상세페이지·가격(전환)":
+            more.append(f"전환율 {_pp(cv0, cv1)}")
+        if x["이전 광고비"] or x["최근 광고비"]:
+            more.append(f"광고비 {_man(x['이전 광고비'])}→{_man(x['최근 광고비'])}")
+        else:
+            more.append("광고 안 함")
+        if imp and v != "광고 노출 감소":
+            more.append(imp)
+        if x["참고"]:
+            more.append(x["참고"])
+        act = VERDICT_ACTION.get(v, "")
+        cvr = cv1 if pd.notna(cv1) else cv0
+        if v in ("광고 노출 감소", "광고 클릭률 하락") and pd.notna(cvr) and cvr < 0.02:
+            act = f"전환율 {cvr:.1%}로 낮음 → 상세페이지 먼저 개선 후 광고 복구"
+        elif v == "자연 검색 유입 감소" and not (x["이전 광고비"] or x["최근 광고비"]) and pd.notna(cvr) and cvr >= 0.1:
+            act = f"광고 안 하는데 전환율 {cvr:.0%}로 높음 → 소액 광고 시험 1순위"
+        drows.append({s.group: x[s.group], "판정": v, "매출 변화": _chg(x["이전 매출"], x["최근 매출"]),
+                      "핵심 근거": why, "함께 볼 숫자": " · ".join(more), "할 일": act})
+    diag = pd.DataFrame(drows)
     return Result("R7", q, f"판매+광고 연결 — {a} vs {b}", fig, top[keep], facts, [x for x in summary if x], acts, caution,
-                  {"판매광고_원인판정": full, "상품x기간_연결표": linked.table})
+                  {"판매광고_원인판정": full, "품목별_진단": diag, "상품x기간_연결표": linked.table}, diag=diag)
 
 
 # ---------- R6 순위 이동 ----------

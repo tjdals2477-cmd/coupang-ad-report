@@ -16,8 +16,18 @@ from analyzer import ai, combine, export_excel, export_pdf, formats, link, loade
 APP_VERSION = "0.1.0"
 st.markdown("""<style>
 .card{background:#fff;border:1px solid #D3E8F7;border-radius:20px;padding:14px 18px;margin:4px 0;
-      box-shadow:0 2px 12px rgba(46,143,216,.07)}
-.k{color:#6A8299;font-size:13px}.v{font-size:18px;font-weight:700;color:#1E5F92;line-height:1.35}
+      box-shadow:0 2px 12px rgba(46,143,216,.07);height:118px;display:flex;flex-direction:column;justify-content:center;overflow:hidden}
+.k{color:#6A8299;font-size:13px;margin-bottom:2px}.v{font-size:17px;font-weight:700;color:#1E5F92;line-height:1.35}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-top:4px}
+.stats div{background:#F2F8FD;border-radius:12px;padding:4px 8px;text-align:center}
+.stats .sk{display:block;color:#6A8299;font-size:11.5px}.stats .sv{display:block;font-size:15px;font-weight:700;color:#1E5F92;white-space:nowrap}
+table.dg{width:100%;border-collapse:separate;border-spacing:0;font-size:13.5px;margin-top:6px;border:1px solid #D3E8F7;border-radius:16px;overflow:hidden}
+table.dg th{background:#EAF5FD;color:#1E3A52;text-align:left;padding:9px 10px;font-weight:700;white-space:nowrap}
+table.dg td{padding:9px 10px;border-top:1px solid #E6F1FA;vertical-align:top;word-break:keep-all;line-height:1.5}
+table.dg td.nm{font-weight:600;color:#1E3A52;min-width:150px}
+table.dg td.mo{white-space:nowrap}
+table.dg .more div{color:#4F6A82;font-size:12.5px}
+.bdg{display:inline-block;border-radius:999px;padding:2px 10px;font-weight:700;font-size:12.5px;white-space:nowrap}
 .card,.sum,.act,.cau{word-break:keep-all;overflow-wrap:anywhere}
 .sum{background:#EEF7FE;border-radius:18px;padding:14px 18px;line-height:1.75}
 .act{background:#E9F8F4;border-radius:18px;padding:12px 18px;margin-top:10px;color:#13624F;line-height:1.7}
@@ -60,6 +70,31 @@ class _Local:
 
 def card(k: str, v: str) -> str:
     return f'<div class="card"><div class="k">{k}</div><div class="v">{v}</div></div>'
+
+
+def stat_card(k: str, items: list[tuple[str, str]]) -> str:
+    cells = "".join(f'<div><span class="sk">{a}</span><span class="sv">{b}</span></div>' for a, b in items)
+    return f'<div class="card"><div class="k">{k}</div><div class="stats">{cells}</div></div>'
+
+
+BADGE = {"판매 중단": ("#F1EFE8", "#444441"), "아이템위너": ("#FAECE7", "#993C1D"), "광고": ("#E3F0FC", "#185FA5"),
+         "유입": ("#E3F0FC", "#185FA5"), "자연": ("#E1F5EE", "#0F6E56"), "상세": ("#FCEFD9", "#854F0B"),
+         "전환": ("#FCEFD9", "#854F0B"), "객단가": ("#EEEDFE", "#3C3489")}
+
+
+def diag_html(d: pd.DataFrame) -> str:
+    from html import escape
+    name = d.columns[0]
+    head = "".join(f"<th>{c}</th>" for c in ["상품", "판정", "매출 변화", "핵심 근거", "함께 볼 숫자", "할 일"])
+    rows = []
+    for _, x in d.iterrows():
+        bg, fg = next((v for k, v in BADGE.items() if k in x["판정"]), ("#F1EFE8", "#444441"))
+        more = "".join(f"<div>· {escape(m)}</div>" for m in str(x["함께 볼 숫자"]).split(" · ") if m)
+        rows.append(f'<tr><td class="nm">{escape(str(x[name]))}</td>'
+                    f'<td><span class="bdg" style="background:{bg};color:{fg}">{escape(x["판정"])}</span></td>'
+                    f'<td class="mo">{escape(x["매출 변화"])}</td><td><b>{escape(x["핵심 근거"])}</b></td>'
+                    f'<td class="more">{more}</td><td>{escape(x["할 일"])}</td></tr>')
+    return f'<table class="dg"><tr>{head}</tr>{"".join(rows)}</table>'
 
 
 # ---------- 사이드바 ----------
@@ -201,8 +236,9 @@ if ad_groups and main_groups is not groups:
                 for j, (pname, row) in enumerate(lt.iterrows()):
                     if j < 3:
                         roas = row["광고 매출"] / row["광고비"] if row["광고비"] else 0
-                        k[j + 1].markdown(card(f"{pname} 광고", f"노출 {row['광고 노출']:,.0f} · 광고비 {row['광고비'] / 10000:,.0f}만 · ROAS {roas:.0%}"),
-                                          unsafe_allow_html=True)
+                        k[j + 1].markdown(stat_card(f"{pname} 광고", [("노출", f"{row['광고 노출'] / 10000:,.0f}만"),
+                                                                     ("광고비", f"{row['광고비'] / 10000:,.0f}만"),
+                                                                     ("ROAS", f"{roas:.0%}")]), unsafe_allow_html=True)
                 if linked.match_imp < 0.8:
                     st.warning("광고 노출의 20% 이상이 판매 파일 옵션과 연결되지 않았습니다. 같은 계정·기간 파일인지 확인해 주세요.")
 
@@ -295,7 +331,11 @@ if results:
                 cau = t.get("caution", r.caution)
                 if cau:
                     st.markdown(f'<div class="cau">주의: {cau}</div>', unsafe_allow_html=True)
-            with st.expander("표 보기"):
+            diag = getattr(r, "diag", None)
+            if diag is not None and not diag.empty:
+                st.markdown("**품목별 진단표** — 판정 · 근거 · 할 일을 한 줄에", help="핵심 근거 = 판정을 내린 결정적 숫자, 함께 볼 숫자 = 같이 확인할 지표")
+                st.markdown(diag_html(diag), unsafe_allow_html=True)
+            with st.expander("표 보기 (전체 숫자)"):
                 st.dataframe(r.table, hide_index=True, use_container_width=True)
 
     # ---------- 4. 내보내기 ----------
