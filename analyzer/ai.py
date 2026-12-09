@@ -8,7 +8,7 @@ import json
 import os
 
 MODEL = "claude-opus-5-5"
-RECIPES = ["R1", "R2", "R3", "R4", "R5", "R6", "R7"]
+RECIPES = ["R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8"]
 
 SYSTEM = (
     "당신은 한국 이커머스(쿠팡 등) 판매·광고 데이터를 분석하는 실무 분석가입니다. "
@@ -24,7 +24,8 @@ R3 포지션 4칸(판매량 × 개당 매출 산점도) — 금액 + 수량. kin
 R4 기간 비교 — 기간 열이 있고 기간 2개 이상. kind=amount|quantity
 R5 매출 감소 원인(유입·전환·객단가 분해) — 기간 2개 + 매출·조회·주문. kind=none
 R6 판매량 순위 vs 매출 순위 — 금액 + 수량. kind=none
-R7 판매+광고 연결 원인 판정 — 광고 보고서가 연결됐을 때만. kind=none"""
+R7 판매+광고 연결 원인 판정 — 광고 보고서가 연결됐을 때만. kind=none
+R8 판매처(채널)별 매출 비중·기간 변화 — 판매처 열이 있을 때. kind=none"""
 
 SUGGEST_SCHEMA = {
     "type": "object",

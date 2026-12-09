@@ -738,6 +738,63 @@ def r6_rankshift(df: pd.DataFrame, s: Schema, n: int = 5) -> Result:
 
 
 # ---------- 카탈로그 ----------
+# ---------- R8 판매처(채널)별 ----------
+def r8_channel(df: pd.DataFrame, s: Schema) -> Result:
+    q = "판매처(채널)별 매출은 어디서 얼마나 나오나?"
+    col = s.amount or s.quantity
+    kind = "amount" if s.amount else "quantity"
+    if not (s.channel and col):
+        return _fail("R8", q, "판매처·채널 열과 매출(또는 판매량) 열이 있어야 해요.")
+    vals = [c for c in (s.amount, s.quantity, s.orders) if c]
+    g = df.groupby(s.channel)[vals].sum(numeric_only=True).sort_values(col, ascending=False)
+    total = g[col].sum()
+    g["비중"] = g[col] / total if total else 0
+    if s.amount and s.orders:
+        g["주문당 매출"] = (g[s.amount] / g[s.orders]).where(g[s.orders] > 0)
+    if s.group:
+        g["판매 상품 수"] = df[df[col] > 0].groupby(s.channel)[s.group].nunique().reindex(g.index).fillna(0).astype(int)
+    fig = go.Figure()
+    per = list(pd.unique(df[s.period])) if s.period and df[s.period].nunique() >= 2 else []
+    ch = g.index.tolist()
+    if per:
+        pv = df.groupby([s.channel, s.period])[col].sum().unstack(s.period).reindex(index=ch, columns=per).fillna(0)
+        for i, p in enumerate(per):
+            fig.add_bar(y=ch, x=pv[p], orientation="h", name=str(p), marker=dict(color=C_LIGHT if i < len(per) - 1 else C_MAIN, cornerradius=6),
+                        text=[fmt(v, kind) for v in pv[p]], textposition="outside")
+        for p in per:
+            g[f"{p}"] = pv[p]
+        g["변화"] = (pv[per[-1]] - pv[per[0]])
+        g["변화율"] = (g["변화"] / pv[per[0]]).where(pv[per[0]] > 0)
+    else:
+        fig.add_bar(y=ch, x=g[col], orientation="h", marker=dict(color=C_MAIN, cornerradius=8),
+                    text=[f"{fmt(v, kind)} ({r:.0%})" for v, r in zip(g[col], g["비중"])], textposition="outside")
+    _layout(fig, 90 + (34 * len(ch) * max(1, len(per)) if per else 48 * len(ch)), barmode="group", showlegend=bool(per),
+            legend=dict(orientation="h", y=1.08))
+    fig.update_yaxes(autorange="reversed")
+    top = g.iloc[0]
+    summary = [f"{g.index[0]}이(가) {metric_name(s, kind)}의 {top['비중']:.0%}를 차지합니다 ({len(g)}개 판매처)."]
+    if len(g) > 1 and top["비중"] >= 0.7:
+        summary.append(f"한 판매처 의존도가 높습니다 — {g.index[0]} 정책·광고비 변화에 매출 전체가 흔들릴 수 있어요.")
+    acts = []
+    if per:
+        up = g["변화"].idxmax(); dn = g["변화"].idxmin()
+        summary.append(f"{per[0]} → {per[-1]}: 가장 늘어난 곳 {up} ({_chg(g.loc[up, per[0]], g.loc[up, per[-1]])}), "
+                       f"가장 줄어든 곳 {dn} ({_chg(g.loc[dn, per[0]], g.loc[dn, per[-1]])}).")
+        if g.loc[dn, "변화"] < 0:
+            acts.append(f"{dn}에서 줄어든 상품을 '지난 기간보다 줄어든 상품' 분석에서 판매처 필터로 확인하세요.")
+    big = g[g[s.orders] >= 20] if s.orders else g.iloc[0:0]
+    if "주문당 매출" in g and big["주문당 매출"].notna().sum() >= 2:
+        hi = big["주문당 매출"].idxmax()
+        summary.append(f"주문당 매출은 {hi}가 가장 큽니다 ({g.loc[hi, '주문당 매출']:,.0f}원) — 대량·B2B 주문이 몰리는 곳인지 확인.")
+    acts.append("비중 작은 판매처는 상위 상품만 골라 등록·가격을 맞추면 적은 노력으로 매출을 늘릴 수 있어요.")
+    table = g.reset_index()
+    facts = {"channel_column": s.channel, "metric": metric_name(s, kind), "periods": [str(p) for p in per],
+             "channels": [{"name": str(i), "value": float(r[col]), "share": round(float(r["비중"]), 4),
+                           **({"change": float(r["변화"])} if per else {})} for i, r in g.head(12).iterrows()]}
+    return Result("R8", q, "판매처별 매출", fig, table, facts, summary, acts, "",
+                  {"판매처별": table})
+
+
 CATALOG = {
     "R1": dict(label="순위 TOP N", chart="가로 막대", fn=r1_top, kinds=True),
     "R2": dict(label="옵션 쏠림(박스차트)", chart="박스차트 + 신호등", fn=r2_spread, kinds=True),
@@ -746,6 +803,7 @@ CATALOG = {
     "R5": dict(label="매출 감소 원인", chart="원인별 막대", fn=r5_drop_cause, kinds=False),
     "R7": dict(label="판매+광고 원인 확정", chart="유입 분해 막대", fn=r7_ads_cause, kinds=False),
     "R6": dict(label="순위 이동", chart="슬로프 차트", fn=r6_rankshift, kinds=False),
+    "R8": dict(label="판매처별 비중", chart="가로 막대", fn=r8_channel, kinds=False),
 }
 
 
@@ -779,6 +837,9 @@ def suggest(df: pd.DataFrame, s: Schema, linked=None) -> list[dict]:
     if linked is not None and not linked.table.empty:
         out.append(dict(recipe="R7", kind=None, question="매출이 줄어든 상품, 광고 노출·위너·자연 검색·상세페이지 중 무엇 때문?",
                         reason="판매와 광고를 옵션 ID로 연결해 원인을 판정합니다."))
+    if s.channel and (s.amount or s.quantity):
+        out.append(dict(recipe="R8", kind=None, question="판매처(채널)별 매출은 어디서 얼마나 나오나?",
+                        reason=f"판매처 {df[s.channel].nunique()}곳."))
     if s.group and s.amount:
         out.append(dict(recipe="R1", kind="amount", question=f"매출 TOP5 {s.group}은(는)?", reason="매출 상위를 먼저 봅니다."))
     if s.group and s.quantity:
@@ -802,7 +863,7 @@ def suggest(df: pd.DataFrame, s: Schema, linked=None) -> list[dict]:
     return out
 
 
-KEYWORDS = [("R7", r"광고"), ("R5", r"원인|이유|왜.*(줄|감소|떨어)|노출|상세|전환"), ("R4", r"늘|줄|지난|전월|비교|변화|증감|기간"), ("R6", r"순위.*(다른|차이)|왜.*순위"),
+KEYWORDS = [("R7", r"광고"), ("R8", r"판매처|채널|쇼핑몰|마켓|사이트|어디서"), ("R5", r"원인|이유|왜.*(줄|감소|떨어)|노출|상세|전환"), ("R4", r"늘|줄|지난|전월|비교|변화|증감|기간"), ("R6", r"순위.*(다른|차이)|왜.*순위"),
             ("R2", r"쏠|몰|분포|고르|옵션|박스"), ("R3", r"포지션|단가|비싸|싸게|4칸|산점"),
             ("R1", r"top|탑|순위|많이|상위|1등|베스트")]
 

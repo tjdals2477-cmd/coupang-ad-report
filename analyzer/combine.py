@@ -37,13 +37,19 @@ def group_sheets(sheets: list[Sheet]) -> list[list[Sheet]]:
 
 def stack(group: list[Sheet], labels: list[str] | None = None) -> tuple[pd.DataFrame, str | None]:
     """한 묶음을 쌓는다. 시트가 2개 이상이면 '기간' 열을 붙여 반환."""
+    has_period = PERIOD_COL in group[0].df.columns  # 주문 내역처럼 파일 안에 월이 있는 경우
     if len(group) == 1:
-        return group[0].df.copy(), None
+        d = group[0].df.copy()
+        return d, (PERIOD_COL if has_period and d[PERIOD_COL].nunique() >= 2 else None)
     labels = labels or [period_label(s.file) for s in group]
     parts = []
     for s, lab in zip(group, labels):
         d = s.df.copy()
-        d.insert(0, PERIOD_COL, lab)
+        if not has_period:
+            d.insert(0, PERIOD_COL, lab)
         parts.append(d)
     df = pd.concat(parts, ignore_index=True)
+    if has_period:  # 여러 주문 파일: 같은 월·상품끼리 다시 합침
+        keys = [c for c in df.columns if not pd.api.types.is_numeric_dtype(df[c])]
+        df = df.groupby(keys, dropna=False, as_index=False).sum(numeric_only=True)
     return df, PERIOD_COL

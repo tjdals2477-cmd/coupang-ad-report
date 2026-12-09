@@ -10,6 +10,8 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import pandas as pd
+
 from analyzer import combine, formats, loader, profiler, recipes
 
 DL = Path(os.environ.get("ANALYZER_SAMPLES", Path.home() / "Downloads"))
@@ -142,3 +144,72 @@ def test_sales_ads_link():
         assert isinstance(v, str) and "," not in v.split(", ")[0] and v[:1].isdigit(), (name, v)
     hdr = [c.value for c in wb["품목별_진단"][1]]
     assert "쿠팡 검색 ID" not in hdr and wb["품목별_진단"].cell(2, hdr.index("주요 옵션ID") + 1).value == "89982812285"
+
+
+# ---------- 주문 내역(플레이오토·사방넷·쇼핑몰 주문 엑셀) ----------
+def _orders_df(unit_price: bool):
+    import numpy as np
+    rng = np.random.default_rng(0)
+    rows = []
+    days = pd.date_range("2026-09-20", "2026-12-05", freq="D")
+    prods = [("LED 평판등 50W", 20000), ("LED 전구 10W", 3000), ("다운라이트 3인치", 5000)]
+    for i in range(900):
+        p, price = prods[i % 3]
+        q = int(rng.choice([1, 1, 1, 2, 4]))
+        d = days[i % len(days)]
+        rows.append({
+            "주문고유번호": str(202600000000000 + i),  # 15자리 주문번호
+            "판매사이트명": ["쿠팡", "11번가", "스마트스토어"][i % 5 % 3],
+            "주문일": d.strftime("%Y-%m-%d ") + ("오후 1:05:00" if i % 2 else "오전 9:30:00"),
+            "상품명": p, "주문선택사항": ["주광색", "전구색"][i % 2],
+            "판매가": price if unit_price else price * q, "주문수량": q,
+            "총판매가(묶음후)": price * q * 3,
+            "상태": "취소완료" if i % 50 == 0 else "배송완료",
+            "구매자명": f"홍길동{i}", "수령자휴대폰번호": "010-0000-0000", "배송지주소": "서울시",
+        })
+    return pd.DataFrame(rows)
+
+
+@pytest.mark.parametrize("unit_price", [False, True])
+def test_order_list_rollup(unit_price):
+    import io
+    from analyzer import orders
+    raw = _orders_df(unit_price)
+    buf = io.BytesIO()
+    raw.to_excel(buf, index=False)
+    sh = loader.load("주문.xlsx", buf.getvalue())
+    assert len(sh) == 1 and sh[0].kind == "orders"
+    df = sh[0].df
+    assert not any(orders.PII.search(c) for c in df.columns)          # 개인정보 없음
+    assert set(df["기간"]) == {"2026년 10월", "2026년 11월"}             # 9월·12월(일부)은 제외
+    kept = raw[~raw["상태"].str.contains("취소")].copy()
+    kept["m"] = pd.to_datetime(kept["주문일"].str[:10]).dt.month
+    kept = kept[kept.m.isin([10, 11])]
+    line = kept["판매가"] * (kept["주문수량"] if unit_price else 1)   # 단가면 ×수량, 줄 합계면 그대로
+    assert df["매출"].sum() == line.sum()
+    assert df["판매량"].sum() == kept["주문수량"].sum()
+    g = combine.group_sheets(sh)[0]
+    d2, per = combine.stack(g)
+    assert per == "기간"
+    cols = formats.apply_known_roles(d2, profiler.profile(d2))
+    s = formats.build_schema(d2, cols, per)
+    assert (s.group, s.amount, s.quantity, s.channel) == ("상품명", "매출", "판매량", "판매처")
+    keys = [q["recipe"] for q in recipes.suggest(d2, s)]
+    assert "R8" in keys and "R4" in keys
+    r = recipes.run("R8", d2, s)
+    assert r.ok and abs(r.table["비중"].sum() - 1) < 1e-9
+
+
+def test_xls_html_and_long_ids():
+    html = ("<html><body><table><tr><th>주문번호</th><th>주문일</th><th>상품명</th><th>수량</th><th>결제금액</th><th>쇼핑몰</th></tr>"
+            + "".join(f"<tr><td>2026112{i:010d}</td><td>2026-11-{1 + i % 28:02d}</td><td>상품{i % 4}</td><td>1</td><td>{1000 * (1 + i % 4)}</td><td>{'AB'[i % 2]}몰</td></tr>"
+                      for i in range(40)) + "</table></body></html>").encode("utf-8")
+    sh = loader.load("export.xls", html)
+    assert sh and sh[0].kind == "orders"
+    assert sh[0].df["매출"].sum() == sum(1000 * (1 + i % 4) for i in range(40))
+    # 주문 내역이 아닌 표의 긴 번호 열은 숫자로 바꾸지 않는다
+    t = pd.DataFrame({"상품명": [f"p{i}" for i in range(20)], "바코드번호": [f"{538009957402 + i}" for i in range(20)], "매출": range(20)})
+    buf = __import__("io").BytesIO()
+    t.astype(str).to_excel(buf, index=False)
+    d = loader.load("t.xlsx", buf.getvalue())[0].df
+    assert not pd.api.types.is_numeric_dtype(d["바코드번호"]) and d["바코드번호"].iloc[0] == "538009957402" and d["매출"].dtype.kind in "iuf"

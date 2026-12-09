@@ -176,6 +176,7 @@ c[1].markdown(card("파일", f"{len(group)}개" + (" → 합산" if period else 
 c[2].markdown(card("행 수", f"{len(df_all):,}"), unsafe_allow_html=True)
 dropped = sum(s.dropped_total_rows for s in group)
 c[3].markdown(card("자동 제외", f"총계 행 {dropped}개"), unsafe_allow_html=True)
+auto.notes = list(dict.fromkeys(n for s in group for n in s.notes)) + auto.notes
 for n in auto.notes:
     st.caption("· " + n)
 

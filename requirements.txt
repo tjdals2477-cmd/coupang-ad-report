@@ -6,3 +6,5 @@ plotly>=5.20
 anthropic>=0.70
 matplotlib>=3.8
 fpdf2>=2.8
+xlrd>=2.0
+lxml>=5.0

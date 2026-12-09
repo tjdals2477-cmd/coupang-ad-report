@@ -17,6 +17,7 @@ class Schema:
     views: str | None = None      # 조회
     orders: str | None = None     # 주문
     period: str | None = None     # 기간 열 (여러 파일 합산 시 '기간')
+    channel: str | None = None    # 판매처·채널 (주문 내역·통합 판매 리포트)
     notes: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict:
@@ -28,6 +29,14 @@ def _has(cols, *names) -> bool:
 
 
 KNOWN = [
+    {
+        "key": "orders",
+        "label": "주문 내역 → 상품별 합산",
+        "match": lambda c: _has(c, "판매처", "상품명", "옵션명", "판매량", "주문"),
+        "schema": dict(group="상품명", item="옵션명", amount="매출", quantity="판매량", orders="주문", channel="판매처"),
+        "roles": {"판매처": "category", "상품명": "group", "옵션명": "item", "주문": "quantity", "원가": "amount"},
+        "notes": [],
+    },
     {
         "key": "coupang_wing_item",
         "label": "쿠팡 Wing 상품(옵션별) 인사이트",
@@ -98,6 +107,11 @@ def build_schema(df: pd.DataFrame, cols: list[dict], period: str | None) -> Sche
     s.orders = s.orders or next((c["name"] for c in cols if c["role"] == "quantity" and "주문" in c["name"]), None)
     if s.group is None:
         s.group = _first(cols, "category") or _first(cols, "id")
+    if s.channel is None:
+        import re
+        s.channel = next((c["name"] for c in cols if c["role"] == "category"
+                          and re.search(r"판매처|판매사이트|쇼핑몰|채널|마켓|channel|mall", c["name"], re.I)
+                          and 2 <= df[c["name"]].nunique() <= 30), None)
     return s
 
 

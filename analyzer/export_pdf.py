@@ -169,6 +169,24 @@ def _chart(r) -> bytes | None:
         ax.set_xlabel("조회 변화 = 광고 클릭 변화 + 자연 조회 변화")
         ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.16), ncol=2, frameon=False, fontsize=9)
         return _png(fig)
+    if r.key == "R8":
+        name = t.columns[0]
+        per = r.facts.get("periods") or []
+        val = [c for c in t.columns if c not in (name,)][0]
+        fig, ax = plt.subplots(figsize=(7.2, 0.5 * len(t) * max(1, len(per)) * 0.7 + 1.0))
+        y = np.arange(len(t))
+        if per:
+            h = 0.8 / len(per)
+            for i, p in enumerate(per):
+                ax.barh(y + i * h - 0.4 + h / 2, t[p].astype(float), height=h, color=C_MAIN if i == len(per) - 1 else C_LIGHT, label=p)
+            ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.12), ncol=len(per), frameon=False, fontsize=9)
+        else:
+            ax.barh(y, t[val].astype(float), color=C_MAIN, height=0.6)
+        ax.set_yticks(y, [str(x) for x in t[name]])
+        ax.invert_yaxis()
+        ax.grid(axis="y", visible=False)
+        ax.xaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{v / 10000:,.0f}만"))
+        return _png(fig)
     if r.key == "R6":
         rows = r.facts["rows"]
         name = list(rows[0].keys())[0]
@@ -211,6 +229,9 @@ def _cell(v, col: str) -> str:
 
 
 class _PDF(FPDF):
+    def normalize_text(self, text):  # 맑은 고딕에 없는 수학 빼기 기호(−) → 하이픈
+        return super().normalize_text(text.replace("−", "-"))
+
     def footer(self):
         self.set_y(-12)
         self.set_font("ko", size=8)
