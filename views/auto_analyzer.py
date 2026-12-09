@@ -357,7 +357,12 @@ if results:
                 st.markdown("**품목별 진단표** — 판정 · 근거 · 할 일을 한 줄에", help="핵심 근거 = 판정을 내린 결정적 숫자, 함께 볼 숫자 = 같이 확인할 지표")
                 st.markdown(diag_html(diag), unsafe_allow_html=True)
             with st.expander("표 보기 (전체 숫자)"):
-                st.dataframe(r.table, hide_index=True, use_container_width=True)
+                tv, _ = export_excel.with_ids(r.table.reset_index(drop=True), r)
+                idcols = [c for c in tv.columns if export_excel.ID_COL.search(str(c))]
+                for c in idcols:
+                    tv[c] = tv[c].map(export_excel._id_text)
+                st.dataframe(tv, hide_index=True, use_container_width=True,
+                             column_config={c: st.column_config.TextColumn(c, help="복사해서 쿠팡 Wing 검색창에 붙여 넣기") for c in idcols})
 
     # ---------- 4. 내보내기 ----------
     st.header("4. 내보내기")
