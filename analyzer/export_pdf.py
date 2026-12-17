@@ -68,6 +68,18 @@ def _barh(labels, values, color, fmt_fn, height=None):
 
 def _chart(r) -> bytes | None:
     t = r.table
+    if r.key == "A1":  # 캠페인 ROAS + 손익분기선
+        sn = short_names(t["캠페인"].tolist(), 22)
+        fig = _barh([sn[x] for x in t["캠페인"]], t["ROAS(%)"].fillna(0).tolist(), C_MAIN, lambda v: f"{v:,.0f}%")
+        be = r.facts.get("breakeven_roas_pct")
+        if be:
+            fig.axes[0].axvline(be, color=C_BAD, ls="--", lw=1.2)
+        return _png(fig)
+    if r.key == "A3" and r.fig is not None:  # 누수 키워드 광고비
+        lk = t[t["등급"].str.startswith("누수")].head(10)
+        if len(lk):
+            return _png(_barh([f"{k} · {c[:8]}" for k, c in zip(lk["키워드"], lk["캠페인"])], lk["광고비"].tolist(), C_BAD,
+                              lambda v: f"{v:,.0f}원"))
     if r.key == "R1":
         name, val = t.columns[1], t.columns[2]
         sn = short_names(t[name].tolist(), 26)

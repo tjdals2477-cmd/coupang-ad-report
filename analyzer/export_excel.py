@@ -13,7 +13,7 @@ from openpyxl.utils import get_column_letter
 HDR = PatternFill("solid", fgColor="2E8FD8")
 THIN = Side(style="thin", color="D9D9D9")
 BORDER = Border(top=THIN, bottom=THIN, left=THIN, right=THIN)
-PCT_HINT = re.compile(r"비중|비율|율|대비|share", re.I)
+PCT_HINT = re.compile(r"비중|비율|율|률|대비|share", re.I)
 
 
 def _sheet_name(name: str, used: set[str]) -> str:

@@ -11,9 +11,10 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
-from analyzer import ai, combine, export_excel, export_pdf, formats, link, loader, profiler, recipes
+from analyzer.recipes import _man
+from analyzer import ad_deep, ai, combine, export_excel, export_pdf, formats, link, loader, profiler, recipes
 
-APP_VERSION = "0.1.0"
+APP_VERSION = "0.2.0"
 st.markdown("""<style>
 .card{background:#fff;border:1px solid #D3E8F7;border-radius:20px;padding:14px 18px;margin:4px 0;
       box-shadow:0 2px 12px rgba(46,143,216,.07);height:118px;display:flex;flex-direction:column;justify-content:center;overflow:hidden}
@@ -37,6 +38,8 @@ table.dg td.more{min-width:190px}
 .sum{background:#EEF7FE;border-radius:18px;padding:14px 18px;line-height:1.75}
 .act{background:#E9F8F4;border-radius:18px;padding:12px 18px;margin-top:10px;color:#13624F;line-height:1.7}
 .cau{color:#7A8DA0;font-size:13px;margin-top:8px;padding-left:6px}
+.head{background:#1E5F92;color:#fff;border-radius:18px;padding:14px 20px;font-size:17px;font-weight:700;line-height:1.5;word-break:keep-all}
+.shift{background:#FFF6E5;border-radius:18px;padding:12px 18px;margin-top:10px;color:#7A5A00;line-height:1.7;word-break:keep-all}
 </style>""", unsafe_allow_html=True)
 
 
@@ -118,6 +121,139 @@ def diag_html(d: pd.DataFrame) -> str:
     return f'<table class="dg"><tr>{head}</tr>{"".join(rows)}</table>'
 
 
+# ---------- 광고 심층 분석 ----------
+@st.cache_data(show_spinner="광고 데이터 정리 중…", ttl=3600, max_entries=4)
+def ad_deep_prepared(sig: tuple, _groups) -> tuple[pd.DataFrame, int]:
+    ad = pd.concat([ad_deep.prepare(combine.stack(g)[0]) for g in _groups], ignore_index=True)
+    n = len(ad)
+    if len(_groups) > 1:  # 같은 기간 파일을 두 번 올린 경우
+        ad = ad.drop_duplicates().reset_index(drop=True)
+    return ad, n - len(ad)
+
+
+@st.cache_data(show_spinner=False, ttl=3600, max_entries=16)
+def ai_ads_cached(ov_json: str, facts_json: str, be: float) -> dict | None:
+    return ai.interpret_ads(json.loads(ov_json), json.loads(facts_json), be)
+
+
+def render_ad_deep(ad_groups, use_ai: bool) -> None:
+    sig = tuple((s.file, s.sheet, len(s.df)) for g in ad_groups for s in g)
+    ad, dup = ad_deep_prepared(sig, ad_groups)
+    ov = ad_deep.overview(ad)
+    st.header("광고 심층 분석")
+    st.caption("파일: " + ", ".join(dict.fromkeys(s.label for g in ad_groups for s in g))
+               + (f" · 겹치는 행 {dup:,}개 제외" if dup else ""))
+    c = st.columns(4)
+    c[0].markdown(card("기간", f"{ov['from']} ~ {ov['to']}" if ov["from"] else "날짜 없음"), unsafe_allow_html=True)
+    c[1].markdown(stat_card("광고비 · 매출", [("광고비", _man(ov["cost"])), ("매출", _man(ov["revenue"])),
+                                            ("ROAS", f"{ov['roas_pct']:.0f}%")]), unsafe_allow_html=True)
+    c[2].markdown(stat_card("클릭 · 주문", [("클릭", f"{ov['clicks']:,.0f}"), ("주문", f"{ov['orders']:,.0f}"),
+                                          ("전환율", f"{ov['cvr']:.1%}")]), unsafe_allow_html=True)
+    c[3].markdown(stat_card("단가", [("CPC", f"{ov['cpc']:,.0f}원"), ("캠페인", f"{ov['campaigns']}개"),
+                                   ("행", f"{len(ad):,}")]), unsafe_allow_html=True)
+
+    with st.form("aa_ad_form"):
+        f = st.columns([1, 1, 2])
+        be = f[0].number_input("손익분기 ROAS (%)", min_value=50, max_value=3000, step=10,
+                               value=int(st.session_state.get("aa_be", 400)),
+                               help="광고비를 써도 남는 게 0이 되는 ROAS. = 100 ÷ 광고 전 이익률(%). 예: 이익률 25% → 400%")
+        mc = f[1].number_input("최소 클릭 (표본 기준)", min_value=1, max_value=200, step=1,
+                               value=int(st.session_state.get("aa_minclk", 10)), help="이보다 클릭이 적은 키워드는 판정하지 않습니다.")
+        keys = f[2].multiselect("분석 항목", list(ad_deep.CATALOG), default=list(ad_deep.CATALOG),
+                                format_func=lambda k: f"{k} {ad_deep.CATALOG[k]}")
+        with st.expander("이익률로 손익분기 ROAS 계산"):
+            m = st.number_input("광고 전 이익률 (%) — 판매가에서 원가·수수료·배송비를 뺀 비율", 1.0, 90.0, 25.0, 0.5)
+            st.caption(f"→ 손익분기 ROAS = 100 ÷ {m:g}% = **{100 / m * 100:,.0f}%** (위 칸에 넣어 주세요)")
+        st.form_submit_button("적용", type="primary")
+    st.session_state.aa_be, st.session_state.aa_minclk = be, mc
+
+    results = ad_deep.run_all(ad, keys, float(be), int(mc))
+    ok = [r for r in results if r.ok and r.key != "A7"]
+    t = None
+    if use_ai and ok:
+        facts = {r.key: r.facts for r in ok}
+        ov_j = json.dumps(ov, ensure_ascii=False, default=str)
+        f_j = json.dumps(facts, ensure_ascii=False, default=str)
+        with st.spinner("AI가 광고 결과를 해석하는 중…"):
+            t = ai_ads_cached(ov_j, f_j, float(be))
+        sent = st.session_state.setdefault("aa_sent", [])
+        title = f"광고 심층 해석 · 손익분기 {be}%"
+        if not any(x[0] == title for x in sent):
+            sent.append((title, ai.ads_payload(ov, facts, float(be))))
+        if t is None:
+            st.caption("AI 해석을 받지 못해 규칙 해석으로 보여 줍니다.")
+
+    interp = {}
+    if t:
+        st.markdown(f'<div class="head">{t["headline"]}</div>', unsafe_allow_html=True)
+        if t.get("budget_shift"):
+            st.markdown(f'<div class="shift"><b>광고비 재배분</b><div>{t["budget_shift"]}</div></div>', unsafe_allow_html=True)
+        for r in results:
+            if r.key in t["sections"]:
+                interp[r.key + r.question] = t["sections"][r.key]
+        if t.get("priorities"):
+            pr = pd.DataFrame(t["priorities"]).rename(columns={"action": "할 일", "target": "대상", "why": "근거", "impact": "기대 효과"})
+            pr.insert(0, "순위", range(1, len(pr) + 1))
+            for r in results:
+                if r.key == "A7":
+                    interp[r.key + r.question] = {"summary": [t["headline"], t.get("budget_shift", "")],
+                                                  "actions": [f"{x['대상']}: {x['할 일']}" for _, x in pr.iterrows()], "caution": ""}
+                    r.sheets["A7_AI_우선순위"] = pr
+
+    for r in results:
+        with st.container(border=True):
+            st.subheader(f"{r.key} · {r.question}")
+            if not r.ok:
+                st.warning(r.summary[0])
+                continue
+            x = interp.get(r.key + r.question, {})
+            left, right = st.columns([3, 2]) if r.fig is not None else (None, st.container())
+            if left is not None:
+                with left:
+                    st.plotly_chart(r.fig, use_container_width=True, config={"displaylogo": False})
+            with right:
+                lines = "".join(f"<div>· {y}</div>" for y in x.get("summary", r.summary) if y)
+                st.markdown(f'<div class="sum"><b>{"AI 해석" if x else "규칙 해석"}</b>{lines}</div>', unsafe_allow_html=True)
+                acts = x.get("actions", r.actions)
+                if acts:
+                    st.markdown('<div class="act"><b>할 일</b>' + "".join(f"<div>· {y}</div>" for y in acts) + "</div>",
+                                unsafe_allow_html=True)
+                cau = x.get("caution", r.caution)
+                if cau:
+                    st.markdown(f'<div class="cau">주의: {cau}</div>', unsafe_allow_html=True)
+            if "A7_AI_우선순위" in r.sheets:
+                st.markdown("**AI 우선순위**")
+                st.dataframe(r.sheets["A7_AI_우선순위"], hide_index=True, use_container_width=True)
+            with st.expander("표 보기 (전체 숫자)", expanded=r.key == "A7"):
+                st.dataframe(r.table, hide_index=True, use_container_width=True)
+
+    st.header("내보내기")
+    meta = dict(format=f"쿠팡 광고 심층 분석 · 손익분기 ROAS {be}%", files=[s.file for g in ad_groups for s in g][:1],
+                rows=len(ad), filter="")
+    daily = ad_deep._agg(ad, "camp").reset_index().rename(columns={"camp": "캠페인", **ad_deep.RENAME})
+    d1, d2 = st.columns(2)
+    with d1:
+        st.download_button("📗 엑셀 다운로드 (제외 키워드 시트 포함)", export_excel.build(results, daily, interp, meta),
+                           file_name="광고_심층분석.xlsx", use_container_width=True,
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    with d2:
+        try:
+            psig = (sig, be, mc, tuple(keys), bool(t))
+            if st.session_state.get("aa_ad_pdf_sig") != psig:
+                with st.spinner("PDF 만드는 중…"):
+                    st.session_state.aa_ad_pdf = export_pdf.build(results, interp, meta)
+                st.session_state.aa_ad_pdf_sig = psig
+            st.download_button("📄 PDF 보고서 다운로드", st.session_state.aa_ad_pdf, file_name="광고_심층분석.pdf",
+                               mime="application/pdf", use_container_width=True)
+        except Exception as e:
+            st.warning(f"PDF를 만들지 못했습니다: {e}")
+    if st.session_state.get("aa_sent"):
+        with st.expander("AI에 보낸 내용 보기"):
+            for title, body in st.session_state.aa_sent:
+                st.markdown(f"**{title}**")
+                st.code(body[:6000], language="json")
+
+
 # ---------- 사이드바 ----------
 with st.sidebar:
     st.subheader("📊 자동 데이터 분석기")
@@ -151,6 +287,13 @@ if not sheets:
 groups = combine.group_sheets(sheets)
 ad_groups = [g for g in groups if link.is_ads(g[0].df)]
 main_groups = [g for g in groups if not link.is_ads(g[0].df)] or groups
+if ad_groups:
+    mode = st.radio("분석 모드", ["광고 심층 분석", "일반 분석"], horizontal=True, key="aa_mode",
+                    help="광고 보고서(Wing 원본 또는 ⑤ 광고보고서 .xlsm)를 올리면 캠페인 손익·지면·키워드·교차 전환·일자·전환 지연을 깊게 봅니다. "
+                         "판매 파일과 연결하려면 '일반 분석'.")
+    if mode == "광고 심층 분석":
+        render_ad_deep(ad_groups, use_ai)
+        st.stop()
 st.header("1. 데이터 진단")
 if len(main_groups) > 1:
     opts = [f"{g[0].label}" + (f" 외 {len(g) - 1}개 (같은 양식)" if len(g) > 1 else "") for g in main_groups]
