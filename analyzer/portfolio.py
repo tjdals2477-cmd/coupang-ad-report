@@ -60,7 +60,7 @@ SELECT f.item_key,
   coalesce(sum(units)       FILTER (WHERE ago = 0), 0) AS u0,
   coalesce(sum(views)       FILTER (WHERE ago = 0), 0) AS v0,
   coalesce(sum(insight_orders) FILTER (WHERE ago = 0), 0) AS o0,
-  coalesce(sum(profit_after_ad) FILTER (WHERE ago = 0), 0) AS p0,
+  coalesce(sum(profit_after_ad - coalesce(mkt_spend, 0)) FILTER (WHERE ago = 0), 0) AS p0,
   coalesce(sum(net_sales)   FILTER (WHERE ago = 0), 0) AS n0,
   coalesce(sum(ad_spend)    FILTER (WHERE ago = 0), 0) AS ad0,
   avg(winner_pct)           FILTER (WHERE ago = 0) AS win0,
@@ -69,7 +69,7 @@ SELECT f.item_key,
   coalesce(sum(units)       FILTER (WHERE ago BETWEEN 1 AND 4), 0) AS u_p,
   coalesce(sum(views)       FILTER (WHERE ago BETWEEN 1 AND 4), 0) AS v_p,
   coalesce(sum(insight_orders) FILTER (WHERE ago BETWEEN 1 AND 4), 0) AS o_p,
-  coalesce(sum(profit_after_ad) FILTER (WHERE ago BETWEEN 1 AND 4), 0) AS p_p,
+  coalesce(sum(profit_after_ad - coalesce(mkt_spend, 0)) FILTER (WHERE ago BETWEEN 1 AND 4), 0) AS p_p,
   avg(winner_pct)           FILTER (WHERE ago BETWEEN 1 AND 4) AS win_p,
   -- 최근 4주(0~3) 합
   coalesce(sum(gross_sales) FILTER (WHERE ago < 4), 0) AS s4,
@@ -78,10 +78,11 @@ SELECT f.item_key,
   coalesce(sum(views)       FILTER (WHERE ago < 4), 0) AS v4,
   coalesce(sum(insight_orders) FILTER (WHERE ago < 4), 0) AS o4,
   coalesce(sum(contribution) FILTER (WHERE ago < 4), 0) AS c4,
-  coalesce(sum(profit_after_ad) FILTER (WHERE ago < 4), 0) AS p4,
+  coalesce(sum(profit_after_ad - coalesce(mkt_spend, 0)) FILTER (WHERE ago < 4), 0) AS p4,
   coalesce(sum(ad_spend)    FILTER (WHERE ago < 4), 0) AS ad4,
+  coalesce(sum(mkt_spend)   FILTER (WHERE ago < 4), 0) AS mk4,
   coalesce(sum(cogs)        FILTER (WHERE ago < 4), 0) AS cogs4,
-  count(*) FILTER (WHERE ago < 4 AND gross_sales > 0 AND profit_after_ad < 0) AS neg_weeks4,
+  count(*) FILTER (WHERE ago < 4 AND gross_sales > 0 AND profit_after_ad - coalesce(mkt_spend, 0) < 0) AS neg_weeks4,
   count(*) FILTER (WHERE ago < 4 AND gross_sales > 0) AS sale_weeks4,
   -- 그 전 4주(4~7) 매출
   coalesce(sum(gross_sales) FILTER (WHERE ago BETWEEN 4 AND 7), 0) AS s4b,
@@ -157,9 +158,14 @@ def problems(r, cvr_med: float) -> list[dict]:
     n4w = max(r["n4w"], 1)
     if not r["cost_known"] and r["s4"] > 0:
         out.append(dict(p="원가 미연결", impact=0, fix="운영 성과 관리에서 원가(이카운트 코드) 연결", check="원가 연결 후 이익 판정"))
+    mk = r.get("mk4", 0) or 0
     if r["cost_known"] and r["p4"] < 0:
         loss = -r["p4"] / n4w
-        if r["ad4"] > 0 and r["c4"] > 0:
+        if mk > 0 and r["p4"] + mk >= 0:
+            out.append(dict(p="마케팅비 미회수", impact=loss,
+                            fix=f"광고까지는 남지만 외부 마케팅비(4주 {_man(mk)})를 못 벌어들임 → 운영 성과 관리 '마케팅비' 탭에서 유형별 효율 확인, 효율 낮은 집행 중단",
+                            check="마케팅 후 이익 0원 이상"))
+        elif r["ad4"] > 0 and r["c4"] > 0:
             out.append(dict(p="광고 후 적자", impact=loss, fix=f"광고비가 공헌이익보다 큼 → 손해 캠페인·키워드 감액 (4주 광고비 {_man(r['ad4'])})",
                             check="광고 후 이익 0원 이상"))
         else:
@@ -270,8 +276,13 @@ def plan(d: pd.DataFrame) -> pd.DataFrame:
                                  확인=f"매출 {_man(r['s_p_avg'])} 회복"))
         elif dc == "축소·정리":
             save = -r["p4"] / max(r["n4w"], 1)
-            act = "광고 중단 또는 목표ROAS 상향" if r["ad4"] > 0 and r["c4"] > 0 else "가격 인상 검토 · 안 되면 재고 소진 후 정리"
-            rows.append(dict(결정=dc, 상품명=nm, 할일=act, 근거=r["why"], 효과=save, 확인="광고 후 이익 0원 이상"))
+            mk = r.get("mk4", 0) or 0
+            if mk > 0 and r["p4"] + mk >= 0:
+                act, chk = f"외부 마케팅 중단·축소 (4주 {_man(mk)}) · 효율 좋은 유형만 남기기", "마케팅 후 이익 0원 이상"
+            else:
+                act = "광고 중단 또는 목표ROAS 상향" if r["ad4"] > 0 and r["c4"] > 0 else "가격 인상 검토 · 안 되면 재고 소진 후 정리"
+                chk = "광고 후 이익 0원 이상"
+            rows.append(dict(결정=dc, 상품명=nm, 할일=act, 근거=r["why"], 효과=save, 확인=chk))
         elif dc == "육성":
             tgt = math.ceil(r["u0"] * 1.3)
             up = (tgt - r["u0"]) * (r["unit_profit"] if _f(r["unit_profit"]) and r["unit_profit"] > 0 else 0)
@@ -435,8 +446,11 @@ def p1_portfolio(m: Mart, as_of, accounts: list[str], scope: str = "") -> Result
         "문제": tbl["problems"].map(lambda ps: " · ".join(x["p"] for x in ps[:3])),
         "4주 매출": tbl["s4"], "비중": tbl["share4"].map(_pc), "성장": tbl["growth"].map(_sg),
         "광고 후 이익률": tbl["margin4"].map(_pc), "광고비율": tbl["adr4"].map(lambda x: _pc(x, 0)),
+        "마케팅비(4주)": tbl["mk4"],
         "전환율": tbl["cvr0"].map(lambda x: _pc(x, 2)), "판매량": tbl["u0"], "판매량 추세": tbl["trend"], "아이템위너": tbl["win0"].map(lambda x: "-" if not _f(x) else f"{x:.0f}%"),
     }).reset_index(drop=True)
+    if not board["마케팅비(4주)"].fillna(0).any():
+        board = board.drop(columns=["마케팅비(4주)"])
 
     facts = {"상품수": len(d), "판정수": cnt.to_dict(), "주수": nw, "전환율중앙값": round(d.attrs["cvr_med"], 4) if _f(d.attrs["cvr_med"]) else None,
              "액션플랜": pl.drop(columns=["item_key", "추세"], errors="ignore").head(10).round(0).to_dict("records") if len(pl) else [],
@@ -444,6 +458,8 @@ def p1_portfolio(m: Mart, as_of, accounts: list[str], scope: str = "") -> Result
     caution = (f"이력 {nw}주 기준. 히어로 = 4주 매출 누적 {HERO_SHARE*100:.0f}% 안 · 비중 2% 이상. "
                f"육성 = 성장 +{GROW_RATE*100:.0f}% 이상 · 증가 중 · 광고 후 이익률 {GROW_MARGIN*100:.0f}% 이상. "
                "축소·정리 = 4주 중 3주 이상 광고 후 적자. 효과는 매출 영향 × 공헌이익률로 낸 추정치입니다.")
+    if d["mk4"].sum() > 0:
+        caution += " 운영 성과 관리 '마케팅비' 탭에 입력한 외부 마케팅비(트래픽·체험단 등)가 있는 상품은 '광고 후 이익'에서 그 비용까지 뺀 값으로 판정합니다."
     if nw < 4:
         caution = f"이력이 {nw}주뿐이라 판정이 흔들릴 수 있습니다. " + caution
     def _txt(df: pd.DataFrame) -> pd.DataFrame:  # 엑셀용: 추세 목록 → 글자

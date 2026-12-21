@@ -51,3 +51,29 @@ def test_extremes_small_shows_all_and_big_shows_ends():
     assert cut and len(out) == 16
     assert set(out.loc[out["_end"] == "상위", "m"]) == set(range(92, 100))
     assert set(out.loc[out["_end"] == "하위", "m"]) == set(range(8))
+
+
+@pytest.mark.skipif(not SAMPLES, reason="samples 패키지 없음")
+def test_marketing_cost_reduces_item_profit():
+    """02_상품 '마케팅비' 열 → 마트 mkt_spend, P1 이익에서 차감, '마케팅비 미회수' 문제."""
+    import io
+    import pandas as pd
+    sh = pd.read_excel(SAMPLES[0], sheet_name=None, dtype=str)
+    s = sh["02_상품"]
+    s["마케팅비"] = 0
+    top = pd.to_numeric(s["판매가매출"], errors="coerce").groupby(s["상품명"]).sum().idxmax()
+    s.loc[s["상품명"] == top, "마케팅비"] = 10_000_000
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf) as w:
+        for k, v in sh.items():
+            v.to_excel(w, sheet_name=k, index=False)
+    p = weekly.load_pack(buf.getvalue())
+    m = mart.build([("x", p)], [])
+    assert m.q("SELECT sum(mkt_spend) FROM fact_item_week").iloc[0, 0] > 0
+    accts = m.q("SELECT DISTINCT account FROM fact_item_week")["account"].tolist()
+    wk = m.q("SELECT max(week_start) FROM fact_item_week").iloc[0, 0]
+    d = portfolio.p1_portfolio(m, wk, accts).data
+    x = d[d["item_name"] == top].iloc[0]
+    assert x["mk4"] > 0 and x["p4"] < 0
+    assert any(q["p"] in ("마케팅비 미회수", "광고 후 적자", "팔수록 손해") for q in x["problems"])
+    m.close()

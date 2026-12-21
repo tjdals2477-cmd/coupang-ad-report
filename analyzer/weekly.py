@@ -169,8 +169,10 @@ def items(p: Pack) -> pd.DataFrame:
     s = p.sheets["02_상품"].copy()
     t = p.sheets["03_트래픽"].copy()
     s["key"], t["key"] = item_key(s), item_key(t)
-    sc = ["판매가매출", "순매출", "판매량", "주문수", "원가", "판매수수료", "물류비", "공헌이익", "광고비", "광고전환매출", "광고후이익"]
+    sc = ["판매가매출", "순매출", "판매량", "주문수", "원가", "판매수수료", "물류비", "공헌이익", "광고비", "광고전환매출", "광고후이익", "마케팅비"]
     tc = ["방문자", "조회", "장바구니", "주문"]
+    if "마케팅비" not in s:  # 예전 패키지 (외부 마케팅비 열 없음)
+        s["마케팅비"] = 0.0
     _num(s, sc), _num(t, tc)
     keep = ["key", "계정", "상품명"] + [c for c in ID_COLS if c in s]
     S = s.groupby(["key", "주차순번", "주차"], as_index=False)[sc].sum(min_count=1)
@@ -287,11 +289,16 @@ def w2_pnl(p: Pack) -> Result:
         return _fail("W2", QUESTIONS["W2"], "기준 주 자료가 없습니다.")
     b = b.iloc[0]
     has_op = pd.notna(b["영업이익"])
+    it = items(p)
+    mk = float(it.loc[it["주차순번"] == 0, "마케팅비"].sum())
     steps = [("순매출", b["순매출"], "absolute"), ("원가", -b["원가"], "relative"), ("판매수수료", -b["판매수수료"], "relative"),
              ("물류비", -b["물류비"], "relative"), ("기타비용", -b["기타비용"], "relative"), ("공헌이익", b["공헌이익"], "total"),
              ("광고비", -b["광고비"], "relative"), ("광고 후 이익", b["광고후이익"], "total")]
     if has_op:
-        steps += [("디스플레이·기타", -(b["광고후이익"] - b["영업이익"]), "relative"), ("영업이익", b["영업이익"], "total")]
+        steps += [("외부 마케팅비", -mk, "relative"), ("디스플레이·기타", -(b["광고후이익"] - mk - b["영업이익"]), "relative"),
+                  ("영업이익", b["영업이익"], "total")]
+    elif mk > 0:
+        steps += [("외부 마케팅비", -mk, "relative"), ("마케팅 후 이익", b["광고후이익"] - mk, "total")]
     steps = [s for s in steps if not (s[2] == "relative" and (pd.isna(s[1]) or s[1] == 0))]
     fig = go.Figure(go.Waterfall(x=[s[0] for s in steps], y=[0 if pd.isna(s[1]) else s[1] for s in steps], measure=[s[2] for s in steps],
                                  text=[_man(s[1]) for s in steps], textposition="outside",
@@ -516,6 +523,9 @@ def rising(p: Pack, it: pd.DataFrame | None = None) -> pd.DataFrame:
 def w4_items(p: Pack, n: int = 10) -> Result:
     it = items(p)
     cur = it[it["주차순번"] == 0].copy()
+    mk_on = cur["마케팅비"].sum() > 0
+    if mk_on:  # 외부 마케팅비가 있으면 상품 이익은 그 비용까지 뺀 값으로 판정
+        cur["광고후이익"] = cur["광고후이익"] - cur["마케팅비"]
     if cur.empty or cur["판매가매출"].sum() <= 0:
         return _fail("W4", QUESTIONS["W4"], "기준 주 상품 매출이 없습니다.")
     cur = cur.sort_values("판매가매출", ascending=False).reset_index(drop=True)
@@ -597,6 +607,8 @@ def w4_items(p: Pack, n: int = 10) -> Result:
     for c in ("비중", "성장률", "광고비율", "광고후이익률"):
         tbl[c] = tbl[c].map(lambda x: _pct(x) if c != "성장률" else _sgn(x))
     summary = [f"매출 상위 {n80}개 상품이 매출의 80%를 만듭니다 (전체 {len(cur)}개)."]
+    if mk_on:
+        summary.append(f"외부 마케팅비 {_man(cur['마케팅비'].sum())}을 쓴 상품은 광고 후 이익에서 그 비용까지 빼서 봤습니다.")
     cnt = cur["판정"].value_counts()
     for g in ("적자 주력", "주력 하락", "연속 하락", "성장 · 흑자"):
         if cnt.get(g):

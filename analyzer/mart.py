@@ -15,7 +15,7 @@ import pandas as pd
 
 from .weekly import Pack, item_key
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2  # 2: fact_item_week.mkt_spend (외부 마케팅비)
 
 # 패키지 시트 열 → 마트 열
 ACCT_MAP = {"판매가매출": "gross_sales", "순매출": "net_sales", "원가": "cogs", "판매수수료": "commission",
@@ -25,7 +25,7 @@ ACCT_MAP = {"판매가매출": "gross_sales", "순매출": "net_sales", "원가"
             "인사이트주문": "insight_orders"}
 ITEM_MAP = {"판매가매출": "gross_sales", "순매출": "net_sales", "판매량": "units", "주문수": "orders", "원가": "cogs",
             "판매수수료": "commission", "물류비": "logistics", "공헌이익": "contribution", "광고비": "ad_spend",
-            "광고전환매출": "ad_sales", "광고후이익": "profit_after_ad"}
+            "광고전환매출": "ad_sales", "광고후이익": "profit_after_ad", "마케팅비": "mkt_spend"}
 TRAF_MAP = {"방문자": "visitors", "조회": "views", "장바구니": "carts", "주문": "insight_orders",
             "광고노출": "ad_impr", "광고클릭": "ad_clicks"}
 ADITEM_MAP = {"광고비": "ad_spend", "노출": "impr", "클릭": "clicks", "전환매출": "ad_sales",
@@ -48,7 +48,7 @@ CREATE TABLE IF NOT EXISTS fact_item_week (
   week_start DATE, week_label VARCHAR, account VARCHAR, item_key VARCHAR, item_name VARCHAR,
   product_id VARCHAR, option_id VARCHAR, sku_id VARCHAR, ecount_code VARCHAR, item_id VARCHAR,
   gross_sales DOUBLE, net_sales DOUBLE, units DOUBLE, orders DOUBLE, cogs DOUBLE, commission DOUBLE, logistics DOUBLE,
-  contribution DOUBLE, ad_spend DOUBLE, ad_sales DOUBLE, profit_after_ad DOUBLE,
+  contribution DOUBLE, ad_spend DOUBLE, ad_sales DOUBLE, profit_after_ad DOUBLE, mkt_spend DOUBLE,
   visitors DOUBLE, views DOUBLE, carts DOUBLE, insight_orders DOUBLE, winner_pct DOUBLE, ad_impr DOUBLE, ad_clicks DOUBLE);
 CREATE TABLE IF NOT EXISTS fact_ad_item_week (
   week_start DATE, account VARCHAR, item_key VARCHAR, item_name VARCHAR,
