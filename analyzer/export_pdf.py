@@ -220,6 +220,50 @@ def _chart(r) -> bytes | None:
         for s in ax.spines.values():
             s.set_visible(False)
         return _png(fig)
+    if r.key in ("W1", "W2", "W3", "W4"):
+        return _weekly_chart(r)
+    return None
+
+
+def _weekly_chart(r) -> bytes | None:
+    """주간 심층 분석(W1~W4) 정적 차트."""
+    man = lambda v: f"{v / 10000:,.0f}만"
+    if r.key == "W1" and "W1_주차추이" in r.sheets:
+        g = r.sheets["W1_주차추이"]
+        fig, ax = plt.subplots(figsize=(7.2, 3.2))
+        x = np.arange(len(g))
+        ax.bar(x, g["판매가매출"], color=[C_MAIN if s == 0 else "#BFD9EE" for s in g["주차순번"]], width=0.6, label="판매가 매출")
+        ax2 = ax.twinx()
+        ax2.plot(x, g["광고후이익"], color=C_GOOD, marker="o", lw=2, label="광고 후 이익")
+        ax.set_xticks(x, g["주차"])
+        ax.yaxis.set_major_formatter(lambda v, _: man(v))
+        ax2.yaxis.set_major_formatter(lambda v, _: man(v))
+        ax2.grid(False)
+        ax.set_title("주차별 매출(막대) · 광고 후 이익(선)", fontsize=10)
+        return _png(fig)
+    if r.key == "W2":
+        t = r.table[~r.table["항목"].str.endswith("률")]
+        vals = [float(str(v).rstrip("%")) for v in t["순매출 대비"]]
+        return _png(_barh(t["항목"].tolist(), vals, C_BAD, lambda v: f"{v:.1f}%"))
+    if r.key == "W3":
+        f = r.facts
+        lab = ["유입", "전환", "객단가"]
+        val = [f["유입효과"], f["전환효과"], f["객단가효과"]]
+        fig, ax = plt.subplots(figsize=(7.2, 2.4))
+        y = np.arange(3)
+        ax.barh(y, val, color=[C_GOOD if v >= 0 else C_BAD for v in val], height=0.55)
+        ax.set_yticks(y, lab)
+        ax.invert_yaxis()
+        ax.axvline(0, color="#9AA9BC", lw=1)
+        for i, v in enumerate(val):
+            ax.text(v, i, f" {'+' if v >= 0 else '-'}{man(abs(v))} ", va="center", ha="left" if v >= 0 else "right", fontsize=9)
+        ax.xaxis.set_major_formatter(lambda v, _: man(v))
+        ax.set_title(f"매출 변화 {man(f['매출변화'])} 분해", fontsize=10)
+        return _png(fig)
+    if r.key == "W4" and "W4_상품" in r.sheets:
+        d = r.sheets["W4_상품"].head(12)
+        sn = short_names(d["상품명"].tolist(), 22)
+        return _png(_barh([sn[x] for x in d["상품명"]], (d["판매가매출"] / 10000).tolist(), C_MAIN, lambda v: f"{v:,.0f}만"))
     return None
 
 

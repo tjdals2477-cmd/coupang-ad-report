@@ -15,3 +15,7 @@ __pycache__/
 
 # 자동 분석기 로컬 샘플
 samples/
+
+# 분석 이력 (DuckDB) — 영업 자료
+*.duckdb
+*.duckdb.wal

@@ -171,6 +171,62 @@ def _layout(fig: go.Figure, height: int, **kw) -> go.Figure:
     return fig
 
 
+# ---------- 산점도: 점이 많으면 양 끝만 ----------
+SCATTER_ALL = 15   # 전체가 이 개수 이하면(직접 추린 자료 등) 모두 표시
+SCATTER_N = 8      # 많으면 효율 상위 N · 하위 N만
+
+
+def extremes(d: pd.DataFrame, score: str, n: int = SCATTER_N, keep_all: int = SCATTER_ALL,
+             eligible: pd.Series | None = None) -> tuple[pd.DataFrame, bool]:
+    """산점도에 찍을 행. 전체가 keep_all 이하면 전부, 아니면 score 상위 n · 하위 n.
+    eligible: 후보 조건(예: 매출 비중 0.5% 이상) — 아주 작은 상품이 양 끝을 차지하지 않게.
+    반환: (찍을 행 + '_end' 열(상위/하위/''), 줄였는지)."""
+    if len(d) <= keep_all:
+        return d.assign(_end=""), False
+    x = d[d[score].notna()]
+    if eligible is not None:
+        x = x[eligible.reindex(x.index).fillna(False).astype(bool)]
+    if len(x) <= 2 * n:
+        return x.assign(_end=""), len(x) < len(d)
+    best = x.nlargest(n, score)
+    worst = x.drop(best.index).nsmallest(n, score)
+    return pd.concat([best.assign(_end="상위"), worst.assign(_end="하위")]), True
+
+
+def text_pos(xs) -> list[str]:
+    """이름 겹침을 줄이려고 x 순서대로 위·아래를 번갈아 붙인다."""
+    order = np.argsort(np.asarray(list(xs), dtype=float))
+    pos = [""] * len(order)
+    for i, k in enumerate(order):
+        pos[k] = "top center" if i % 2 == 0 else "bottom center"
+    return pos
+
+
+def rank_bars(names, values, colors, texts, hovers, title: str = "", xtitle: str = "") -> go.Figure:
+    """효율 상위·하위 순위 막대 (위 = 좋음). 이름이 축에 붙어 겹치지 않는다. values는 % 숫자."""
+    names, values = list(names), [float(v) for v in values]
+    seen: dict[str, int] = {}
+    labels = []
+    for n in names:  # 짧은 이름이 같아도 막대가 합쳐지지 않게
+        k = seen.get(n, 0)
+        seen[n] = k + 1
+        labels.append(n + "\u200b" * k)
+    order = list(np.argsort(values))  # 아래→위 = 낮음→높음
+    fig = go.Figure(go.Bar(
+        y=[labels[i] for i in order], x=[values[i] for i in order], orientation="h",
+        marker=dict(color=[colors[i] for i in order]), text=[texts[i] for i in order], textposition="outside",
+        cliponaxis=False, hovertext=[hovers[i] for i in order], hovertemplate="%{hovertext}<extra></extra>"))
+    fig.add_vline(x=0, line=dict(color=C_MID, width=1))
+    _layout(fig, max(300, 30 * len(names) + 90), xaxis=dict(title=xtitle, ticksuffix="%"), yaxis=dict(automargin=True))
+    lo, hi = min(values + [0]), max(values + [0])
+    pad = (hi - lo) * 0.45 or 10
+    fig.update_xaxes(range=[lo - (pad * 1.7 if lo < 0 else 0), hi + pad])
+    if title:
+        fig.update_layout(title=dict(text=title, font=dict(size=12.5, color=C_MID), x=0, xanchor="left", y=0.99, yanchor="top"),
+                          margin=dict(t=58 if "<br>" in title else 40))
+    return fig
+
+
 def _fail(key: str, question: str, why: str) -> Result:
     return Result(key, question, question, None, pd.DataFrame(), {"error": why}, [why], ok=False)
 

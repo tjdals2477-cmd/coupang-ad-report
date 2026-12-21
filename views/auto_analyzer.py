@@ -12,9 +12,9 @@ import pandas as pd
 import streamlit as st
 
 from analyzer.recipes import _man
-from analyzer import ad_deep, ai, combine, export_excel, export_pdf, formats, link, loader, profiler, recipes
+from analyzer import ad_deep, ai, combine, export_excel, export_pdf, formats, link, loader, mart, portfolio, profiler, recipes, weekly
 
-APP_VERSION = "0.2.0"
+APP_VERSION = "0.4.0"
 st.markdown("""<style>
 .card{background:#fff;border:1px solid #D3E8F7;border-radius:20px;padding:14px 18px;margin:4px 0;
       box-shadow:0 2px 12px rgba(46,143,216,.07);height:118px;display:flex;flex-direction:column;justify-content:center;overflow:hidden}
@@ -39,6 +39,26 @@ table.dg td.more{min-width:190px}
 .act{background:#E9F8F4;border-radius:18px;padding:12px 18px;margin-top:10px;color:#13624F;line-height:1.7}
 .cau{color:#7A8DA0;font-size:13px;margin-top:8px;padding-left:6px}
 .head{background:#1E5F92;color:#fff;border-radius:18px;padding:14px 20px;font-size:17px;font-weight:700;line-height:1.5;word-break:keep-all}
+.block-container{max-width:1600px !important}
+.pf-head{font-size:17px;font-weight:700;color:#1E3A52;margin:6px 0 12px;line-height:1.5;word-break:keep-all}
+.dc-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px;margin:4px 0 14px}
+.dc{background:#fff;border:1px solid #E1ECF5;border-left:5px solid var(--c);border-radius:14px;padding:10px 12px;line-height:1.35}
+.dc .t{font-size:12.5px;font-weight:700;color:var(--c)}
+.dc .n{font-size:24px;font-weight:800;color:#1E3A52}.dc .n small{font-size:13px;font-weight:600;color:#6A8299;margin-left:2px}
+.dc .s{font-size:12px;color:#4F6A82}.dc .up{color:#0F8A5F;font-weight:700}.dc .dn{color:#C0392B;font-weight:700}
+.mix{display:flex;height:34px;border-radius:10px;overflow:hidden;margin:4px 0 4px;border:1px solid #E1ECF5}
+.mix div{display:flex;align-items:center;justify-content:center;color:#fff;font-size:12px;font-weight:700;white-space:nowrap;overflow:hidden}
+.mix-l{font-size:12px;color:#6A8299;margin-bottom:16px}
+.ac-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:12px;margin:6px 0 10px}
+.ac{background:#fff;border:1px solid #E1ECF5;border-top:4px solid var(--c);border-radius:16px;padding:12px 14px;display:flex;flex-direction:column;gap:6px;word-break:keep-all}
+.ac .top{display:flex;justify-content:space-between;align-items:center}
+.ac .rk{font-size:12px;color:#7A8DA0;font-weight:700}
+.ac .nm{font-weight:700;color:#1E3A52;font-size:14.5px;line-height:1.4}
+.ac .id{font-size:11px;color:#7A8DA0}
+.ac .ef{font-size:22px;font-weight:800;color:#0F8A5F}.ac .ef small{font-size:12px;color:#6A8299;font-weight:600}
+.ac .do{font-size:13.5px;color:#1E3A52;line-height:1.55}
+.ac .why{font-size:12px;color:#6A8299;line-height:1.5}
+.ac .ck{font-size:12.5px;background:#F2F8FD;border-radius:10px;padding:6px 9px;color:#1E5F92;margin-top:auto}
 .shift{background:#FFF6E5;border-radius:18px;padding:12px 18px;margin-top:10px;color:#7A5A00;line-height:1.7;word-break:keep-all}
 </style>""", unsafe_allow_html=True)
 
@@ -74,6 +94,15 @@ class _Local:
 
     def getvalue(self) -> bytes:
         return self._p.read_bytes()
+
+
+def show_fig(r, key: str) -> None:
+    """차트 표시. 점을 줄인 산점도는 '전체 상품 보기' 토글로 전체 차트를 볼 수 있게."""
+    fig = r.fig
+    if getattr(r, "fig_all", None) is not None:
+        if st.toggle("전체 상품 보기", key=f"aa_all_{key}", help="기본은 효율 상위·하위만 보여 줍니다. 켜면 매출 상위 상품까지 모두 찍습니다."):
+            fig = r.fig_all
+    st.plotly_chart(fig, use_container_width=True, config={"displaylogo": False})
 
 
 def card(k: str, v: str) -> str:
@@ -188,7 +217,7 @@ def render_ad_deep(ad_groups, use_ai: bool) -> None:
         st.markdown(f'<div class="head">{t["headline"]}</div>', unsafe_allow_html=True)
         if t.get("budget_shift"):
             st.markdown(f'<div class="shift"><b>광고비 재배분</b><div>{t["budget_shift"]}</div></div>', unsafe_allow_html=True)
-        for r in results:
+        for r in list(results) + ([p1] if p1 is not None else []):
             if r.key in t["sections"]:
                 interp[r.key + r.question] = t["sections"][r.key]
         if t.get("priorities"):
@@ -254,6 +283,331 @@ def render_ad_deep(ad_groups, use_ai: bool) -> None:
                 st.code(body[:6000], language="json")
 
 
+# ---------- 주간 심층 분석 (운영 성과 관리 패키지) ----------
+@st.cache_data(show_spinner="주간 분석 패키지 읽는 중…", ttl=3600, max_entries=8)
+def is_pack_cached(name: str, data: bytes) -> bool:
+    return weekly.is_pack(data)
+
+
+@st.cache_data(show_spinner="주간 분석 패키지 읽는 중…", ttl=3600, max_entries=8)
+def pack_cached(name: str, data: bytes):
+    p = weekly.load_pack(data)
+    return p, weekly.run_all(p)
+
+
+@st.cache_data(show_spinner="분석 마트(DuckDB) 만드는 중…", ttl=3600, max_entries=4)
+def mart_cached(packs: tuple, hists: tuple, base_name: str):
+    """packs = ((이름, 바이트), …), hists = (바이트, …). 기준 패키지 범위로 선택과 집중(P1)을 계산."""
+    loaded = [(n, weekly.load_pack(b)) for n, b in packs]
+    m = mart.build(loaded, list(hists))
+    try:
+        p = dict(loaded)[base_name]
+        accts = sorted(set(p.sheets["02_상품"]["계정"].astype(str)) | set(p.sheets["01_계정"]["계정"].astype(str)))
+        a = p.sheets["01_계정"]
+        as_of = pd.to_datetime(a.loc[a["주차순번"] == 0, "주차시작"].iloc[0]).date()
+        try:
+            p1 = portfolio.p1_portfolio(m, as_of, accts, p.account or "전체")
+        except Exception as e:
+            p1 = recipes._fail("P1", portfolio.QUESTION, f"계산 중 오류: {e}")
+        return p1, m.summary(), m.export_bytes()
+    finally:
+        m.close()
+
+
+@st.cache_data(show_spinner=False, ttl=3600, max_entries=16)
+def ai_weekly_cached(meta_json: str, facts_json: str) -> dict | None:
+    return ai.interpret_weekly(json.loads(meta_json), json.loads(facts_json))
+
+
+def _fmt_table(t: pd.DataFrame) -> pd.DataFrame:
+    t = t.copy()
+    for c in t.columns:
+        if pd.api.types.is_float_dtype(t[c]) or pd.api.types.is_integer_dtype(t[c]):
+            t[c] = t[c].map(lambda v: "" if pd.isna(v) else f"{v:,.0f}")
+    return t
+
+
+P_COLOR = {"히어로 지키기": "#1E5F92", "히어로 경보": "#C0392B", "육성": "#0F8A5F", "발굴": "#6C5CC4", "개선": "#C77C00",
+           "축소·정리": "#8a2d2d", "유지": "#7A8DA0"}
+
+
+def _badge(x: str) -> str:
+    c = P_COLOR.get(x, "#7A8DA0")
+    return f'<span class="bdg" style="background:{c}1A;color:{c}">{x}</span>'
+
+
+PIPE = ["히어로 지키기", "히어로 경보", "육성", "발굴", "개선", "축소·정리", "유지"]
+
+
+def _pipe(stt: pd.DataFrame) -> pd.DataFrame:
+    return stt.assign(_o=stt["결정"].map({k: i for i, k in enumerate(PIPE)})).sort_values("_o")
+
+
+def _decision_cards(stt: pd.DataFrame) -> str:
+    out = []
+    for _, r in _pipe(stt).iterrows():
+        c = P_COLOR.get(r["결정"], "#7A8DA0")
+        ch = ""
+        if pd.notna(r["지난주상품수"]):
+            d = int(r["상품수"] - r["지난주상품수"])
+            ch = (f"<span class='up'>▲{d}</span>" if d > 0 else f"<span class='dn'>▼{-d}</span>" if d < 0 else "") + (" 지난주 대비" if d else "지난주와 같음")
+        act = f"할 일 {int(r['할일수'])} · 주 +{_man(r['효과합'])}" if r["할일수"] else "할 일 없음"
+        out.append(f"<div class='dc' style='--c:{c}'><div class='t'>{r['결정']}</div>"
+                   f"<div class='n'>{int(r['상품수'])}<small>개</small></div>"
+                   f"<div class='s'>매출 {r['매출비중']*100:.1f}% · 이익 {_man(r['4주광고후이익'])}</div>"
+                   f"<div class='s'>{ch}</div><div class='s'>{act}</div></div>")
+    return "<div class='dc-grid'>" + "".join(out) + "</div>"
+
+
+def _mix_bar(stt: pd.DataFrame) -> str:
+    seg = []
+    x = _pipe(stt[stt["매출비중"] > 0])
+    for _, r in x.iterrows():
+        w = r["매출비중"] * 100
+        c = P_COLOR.get(r["결정"], "#7A8DA0")
+        lab = f"{r['결정']} {w:.0f}%" if w >= 9 else (f"{w:.0f}%" if w >= 3 else "")
+        seg.append(f"<div style='width:{w:.2f}%;background:{c}' title='{r['결정']} {w:.1f}%'>{lab}</div>")
+    return ("<div style='font-size:13px;font-weight:700;color:#1E3A52'>최근 4주 매출 구성</div>"
+            f"<div class='mix'>{''.join(seg)}</div><div class='mix-l'>"
+            + " ".join(f"<span style='white-space:nowrap;margin-right:12px'><span style='display:inline-block;width:10px;height:10px;"
+                       f"border-radius:3px;background:{P_COLOR.get(r['결정'], '#7A8DA0')};margin-right:4px'></span>"
+                       f"{r['결정']} {r['매출비중']*100:.1f}%</span>" for _, r in x.iterrows()) + "</div>")
+
+
+def _spark(vals, color: str = "#1E5F92", w: int = 96, h: int = 30) -> str:
+    """판매량 추세 미니 그래프 (SVG). 오래된 주 → 기준 주."""
+    try:
+        v = [float(x) for x in vals]
+    except Exception:
+        return ""
+    if len(v) < 2:
+        return ""
+    hi = max(v) or 1
+    pts = [(i * (w - 6) / (len(v) - 1) + 3, h - 4 - (x / hi) * (h - 8)) for i, x in enumerate(v)]
+    path = " ".join(f"{x:.1f},{y:.1f}" for x, y in pts)
+    lx, ly = pts[-1]
+    return (f"<div title='주별 판매량: {' → '.join(f'{x:,.0f}' for x in v)}' style='text-align:right'>"
+            f"<svg width='{w}' height='{h}'><polyline points='{path}' fill='none' stroke='{color}' stroke-width='2' "
+            f"stroke-linejoin='round'/><circle cx='{lx:.1f}' cy='{ly:.1f}' r='3' fill='{color}'/></svg>"
+            f"<div style='font-size:10.5px;color:#7A8DA0'>판매량 {v[0]:,.0f}→{v[-1]:,.0f}</div></div>")
+
+
+def _action_cards(v: pd.DataFrame) -> str:
+    out = []
+    for _, r in v.iterrows():
+        c = P_COLOR.get(r["결정"], "#7A8DA0")
+        out.append(f"<div class='ac' style='--c:{c}'><div class='top'>{_badge(r['결정'])}<span class='rk'>#{r['순위']}</span></div>"
+                   f"<div class='nm'>{r['상품명']}<div class='id'>{r.get('ID', '')}</div></div>"
+                   f"<div style='display:flex;justify-content:space-between;align-items:flex-end'>"
+                   f"<div class='ef'>+{_man(r['효과'])}<small> /주 추정</small></div>{_spark(r.get('추세'), c)}</div>"
+                   f"<div class='do'>{r['할일']}</div><div class='why'>근거: {r['근거']}</div>"
+                   f"<div class='ck'>✔ 다음 주 확인: {r['확인']}</div></div>")
+    return "<div class='ac-grid'>" + "".join(out) + "</div>"
+
+
+def render_portfolio(p1, msum: dict, mbytes: bytes, scope: str, base: str) -> None:
+    with st.container(border=True):
+        st.subheader(f"P1 · 선택과 집중 — {portfolio.QUESTION}")
+        st.caption(f"분석 마트: 이력 {msum['주수']}주 ({msum['처음']} ~ {msum['마지막']}) · 상품 {msum['상품수']:,}개 · "
+                   f"계정 {', '.join(msum['계정'])}. 이력이 길수록 판정이 정확해집니다.")
+        if not p1.ok:
+            st.warning(p1.summary[0])
+            return
+        pl = getattr(p1, "plan", pd.DataFrame())
+        stt = getattr(p1, "stats", pd.DataFrame())
+        tr0 = getattr(p1, "trans", pd.DataFrame())
+        # 한 줄 방향
+        head = []
+        if len(stt):
+            hero = stt[stt["결정"].isin(["히어로 지키기", "히어로 경보"])]
+            if len(hero):
+                head.append(f"히어로 {int(hero['상품수'].sum())}개가 매출 {hero['매출비중'].sum()*100:.0f}%")
+        if len(pl):
+            head.append(f"다음 주 할 일 {len(pl)}개 · 추정 주 +{_man(pl['효과'].sum())}")
+        if len(tr0):
+            head.append(f"승격 {int((tr0[''] == '▲').sum())} · 강등 {int((tr0[''] == '▼').sum())}")
+        if head:
+            st.markdown(f'<div class="pf-head">{" · ".join(head)}</div>', unsafe_allow_html=True)
+        if len(stt):
+            st.markdown(_decision_cards(stt), unsafe_allow_html=True)
+            st.markdown(_mix_bar(stt), unsafe_allow_html=True)
+        if len(pl):
+            st.markdown("#### 다음 주 할 일 — 추정 효과(이익) 큰 순")
+            kinds = ["전체"] + [k for k in portfolio.ORDER if k in set(pl["결정"])]
+            k = st.segmented_control("결정", kinds, default="전체", key="aa_plan_kind", label_visibility="collapsed")
+            v = pl if not k or k == "전체" else pl[pl["결정"] == k]
+            st.markdown(_action_cards(v.head(6)), unsafe_allow_html=True)
+            with st.expander(f"할 일 전체 표 ({len(v)}개)", expanded=False):
+                rows = "".join(
+                    f"<tr><td>{r['순위']}</td><td>{_badge(r['결정'])}</td><td class='nm'>{r['상품명']}"
+                    f"<div style='font-size:11.5px;color:#6A8299;font-weight:400'>{r.get('ID', '')}</div></td>"
+                    f"<td style='min-width:230px'>{r['할일']}</td><td style='min-width:170px'>{r['근거']}</td>"
+                    f"<td class='mo'>{_man(r['효과'])}</td><td style='min-width:140px'>{r['확인']}</td></tr>"
+                    for _, r in v.iterrows())
+                st.markdown("<div style='overflow-x:auto'><table class='dg'><tr><th>#</th><th>결정</th><th>상품</th><th>할 일</th><th>근거</th>"
+                            f"<th>효과/주</th><th>다음 주 확인</th></tr>{rows}</table></div>", unsafe_allow_html=True)
+        with st.expander("판정 요약 (규칙)", expanded=False):
+            st.markdown("".join(f"<div>· {y}</div>" for y in p1.summary), unsafe_allow_html=True)
+        tr = getattr(p1, "trans", pd.DataFrame())
+        if len(tr):
+            st.markdown(f"#### 단계 이동 — 지난주 대비 승격 {int((tr[''] == '▲').sum())} · 강등 {int((tr[''] == '▼').sum())}")
+            if getattr(p1, "fig_flow", None) is not None:
+                st.plotly_chart(p1.fig_flow, use_container_width=True, config={"displaylogo": False})
+                st.caption("초록 = 승격, 빨강 = 강등. 단계가 바뀐 상품만 그립니다.")
+            with st.expander(f"승격·강등 상품 목록 {len(tr)}개", expanded=False):
+                t = tr.copy()
+                t["지난주"] = t["지난주"].map(_badge)
+                t["이번 주"] = t["이번 주"].map(_badge)
+                rows = "".join(f"<tr><td style='color:{'#0F8A5F' if r[''] == '▲' else '#C0392B'}'>{r['']}</td>"
+                               f"<td class='nm'>{r['상품명']}</td><td style='white-space:nowrap'>{r['지난주']} → {r['이번 주']}</td><td>{r['근거']}</td></tr>"
+                               for _, r in t.iterrows())
+                st.markdown(f"<div style='overflow-x:auto'><table class='dg'><tr><th></th><th>상품</th><th>단계</th><th>근거</th></tr>{rows}</table></div>",
+                            unsafe_allow_html=True)
+        show_fig(p1, "P1")
+        st.markdown(f'<div class="cau">판정 기준: {p1.caution}</div>', unsafe_allow_html=True)
+        b = p1.table.copy()
+        kinds = ["전체"] + [k for k in portfolio.ORDER if k in set(b["결정"])]
+        k2 = st.segmented_control("보드", kinds, default="전체", key="aa_board_kind", label_visibility="collapsed")
+        if k2 and k2 != "전체":
+            b = b[b["결정"] == k2]
+        first = ["결정", "상품명", "판매량 추세", "근거", "문제"]
+        b = b[[c for c in first if c in b] + [c for c in b.columns if c not in first]]
+        b["4주 매출"] = b["4주 매출"].map(_man)
+        b["판매량"] = b["판매량"].map(lambda x: f"{x:,.0f}")
+        st.markdown(f"**선택과 집중 보드** — 유지를 뺀 {len(b)}개")
+        st.dataframe(b, hide_index=True, use_container_width=True,
+                     column_config={"판매량 추세": st.column_config.LineChartColumn("판매량 추세", help="오래된 주 → 기준 주 (상품마다 자기 범위로 그려 모양만 비교)")})
+        st.download_button("🗄️ 분석 이력 받기 (.duckdb) — 다음 주에 패키지와 같이 올리세요", mbytes,
+                           file_name=f"분석이력_{scope}_{base}.duckdb", mime="application/octet-stream",
+                           use_container_width=True, key="aa_mart_dl")
+
+
+def render_weekly(f, use_ai: bool, packs=(), hists=()) -> None:
+    try:
+        p, results = pack_cached(f.name, f.getvalue())
+    except Exception as e:
+        st.error(f"{f.name}: 주간 분석 패키지를 읽지 못했습니다 ({e})")
+        return
+    try:
+        p1, msum, mbytes = mart_cached(tuple((x.name, x.getvalue()) for x in packs) or ((f.name, f.getvalue()),),
+                                       tuple(h.getvalue() for h in hists), f.name)
+    except Exception as e:
+        st.error(f"분석 마트를 만들지 못했습니다 ({e})")
+        p1, msum, mbytes = None, None, None
+    g = weekly.acct_total(p)
+    b = g[g["주차순번"] == 0].iloc[0]
+    st.header(f"주간 심층 분석 · {p.account or '전체'} · {p.base}")
+    st.caption(f"파일: {f.name} · 비교 {p.n}주 ({p.weeks[0]} ~ {p.weeks[-1]}) · " + p.info.get("계정별 마지막 자료", ""))
+    pv = g[g["주차순번"] == -1]
+    pv = pv.iloc[0] if len(pv) else None
+    chg = (lambda col: weekly._sgn(weekly._chg(b[col], pv[col]))) if pv is not None else (lambda col: "-")
+    c = st.columns(4)
+    c[0].markdown(stat_card("매출", [("판매가", _man(b["판매가매출"])), ("전주 대비", chg("판매가매출")), ("판매량", f"{b['판매량']:,.0f}")]),
+                  unsafe_allow_html=True)
+    c[1].markdown(stat_card("이익", [("광고 후", _man(b["광고후이익"])), ("전주 대비", chg("광고후이익")),
+                                   ("영업이익", _man(b["영업이익"]) if pd.notna(b["영업이익"]) else "-")]), unsafe_allow_html=True)
+    c[2].markdown(stat_card("광고", [("광고비", _man(b["광고비"])), ("광고비율", weekly._pct(b["광고비율"])), ("전주 대비", chg("광고비"))]),
+                  unsafe_allow_html=True)
+    c[3].markdown(stat_card("유입 · 전환", [("조회", f"{b['조회']:,.0f}"), ("전환율", weekly._pct(b["구매전환율"], 2)),
+                                          ("객단가", f"{b['객단가']:,.0f}" if pd.notna(b["객단가"]) else "-")]), unsafe_allow_html=True)
+
+    ok = [r for r in results if r.ok] + ([p1] if p1 is not None and p1.ok else [])
+    t = None
+    if use_ai and ok:
+        meta = {"계정": p.account, "기준주": p.base, "전주": p.prev, "비교주수": p.n, "주의": p.notes}
+        facts = {r.key: r.facts for r in ok}
+        m_j, f_j = json.dumps(meta, ensure_ascii=False), json.dumps(facts, ensure_ascii=False, default=str)
+        with st.spinner("AI가 주간 결과를 해석하는 중…"):
+            t = ai_weekly_cached(m_j, f_j)
+        sent = st.session_state.setdefault("aa_sent", [])
+        title = f"주간 해석 · {p.account} · {p.base}"
+        if not any(x[0] == title for x in sent):
+            sent.append((title, ai.weekly_payload(meta, facts)))
+        if t is None:
+            st.caption("AI 해석을 받지 못해 규칙 해석으로 보여 줍니다.")
+    interp = {}
+    if t:
+        st.markdown(f'<div class="head">{t["headline"]}</div>', unsafe_allow_html=True)
+        for r in list(results) + ([p1] if p1 is not None else []):
+            if r.key in t["sections"]:
+                interp[r.key + r.question] = t["sections"][r.key]
+        if t.get("priorities"):
+            pr = pd.DataFrame(t["priorities"]).rename(columns={"action": "할 일", "target": "대상", "why": "근거", "impact": "기대 효과"})
+            pr.insert(0, "순위", range(1, len(pr) + 1))
+            st.markdown("**다음 주 우선순위 (AI)**")
+            st.dataframe(pr, hide_index=True, use_container_width=True)
+            results[0].sheets["AI_우선순위"] = pr
+
+    if p1 is not None:
+        x = interp.get("P1" + portfolio.QUESTION)
+        if x and x.get("summary"):
+            st.markdown('<div class="act"><b>AI 해석 · 선택과 집중</b>' + "".join(f"<div>· {y}</div>" for y in x["summary"]) + "</div>",
+                        unsafe_allow_html=True)
+        render_portfolio(p1, msum, mbytes, p.account or "전체", str(p.base).replace(" ", ""))
+        st.markdown("### 근거 — 계정·손익·원인·상품")
+
+    for r in results:
+        with st.container(border=True):
+            st.subheader(f"{r.key} · {weekly.CATALOG[r.key]} — {r.question}")
+            if not r.ok:
+                st.warning(r.summary[0])
+                continue
+            x = interp.get(r.key + r.question, {})
+            left, right = st.columns([3, 2])
+            with left:
+                show_fig(r, r.key)
+            with right:
+                lines = "".join(f"<div>· {y}</div>" for y in x.get("summary", r.summary) if y)
+                st.markdown(f'<div class="sum"><b>{"AI 해석" if x else "규칙 해석"}</b>{lines}</div>', unsafe_allow_html=True)
+                acts = x.get("actions", r.actions)
+                if acts:
+                    st.markdown('<div class="act"><b>할 일</b>' + "".join(f"<div>· {y}</div>" for y in acts) + "</div>",
+                                unsafe_allow_html=True)
+                cau = x.get("caution", r.caution)
+                if cau:
+                    st.markdown(f'<div class="cau">주의: {cau}</div>', unsafe_allow_html=True)
+            if "W4_급상승" in r.sheets:
+                up = r.sheets["W4_급상승"].copy()
+                st.markdown(f"**판매량 급상승 상품 {len(up)}개** — 매출이 작아도 판매량이 갑자기 늘어난 상품 (잠재력 순)")
+                pots = ["전체"] + list(dict.fromkeys(up["잠재력"]))
+                pk = st.segmented_control("잠재력", pots, default="전체", key="aa_rise_pot", label_visibility="collapsed")
+                if pk and pk != "전체":
+                    up = up[up["잠재력"] == pk]
+                for c in ("광고비율", "광고 후 이익률"):
+                    up[c] = up[c].map(lambda v: weekly._pct(v))
+                up["배수"] = up["배수"].map(lambda v: "신규" if pd.isna(v) else f"{v:.1f}배")
+                up["판매량 증가"] = up["판매량 증가"].map(lambda v: f"+{v:,.0f}")
+                up["판매가매출"] = up["판매가매출"].map(_man)
+                st.dataframe(up, hide_index=True, use_container_width=True)
+            with st.expander("표 보기 (전체 숫자)", expanded=r.key == "W1"):
+                st.dataframe(_fmt_table(r.table), hide_index=True, use_container_width=True)
+
+    st.header("내보내기")
+    meta = dict(format=f"주간 심층 분석 · {p.account} · {p.base} · 비교 {p.n}주", files=[f.name], rows=len(p.sheets["02_상품"]), filter="")
+    results = ([p1] if p1 is not None and p1.ok else []) + list(results)
+    d1, d2 = st.columns(2)
+    with d1:
+        st.download_button("📗 엑셀 다운로드", export_excel.build(results, p.sheets["01_계정"], interp, meta),
+                           file_name=f"주간심층분석_{p.account}_{p.base}.xlsx", use_container_width=True,
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    with d2:
+        try:
+            psig = (f.name, len(f.getvalue()), bool(t), len(hists), len(packs))
+            if st.session_state.get("aa_wk_pdf_sig") != psig:
+                with st.spinner("PDF 만드는 중…"):
+                    st.session_state.aa_wk_pdf = export_pdf.build(results, interp, meta)
+                st.session_state.aa_wk_pdf_sig = psig
+            st.download_button("📄 PDF 보고서 다운로드", st.session_state.aa_wk_pdf, file_name=f"주간심층분석_{p.account}_{p.base}.pdf",
+                               mime="application/pdf", use_container_width=True)
+        except Exception as e:
+            st.warning(f"PDF를 만들지 못했습니다: {e}")
+    if st.session_state.get("aa_sent"):
+        with st.expander("AI에 보낸 내용 보기"):
+            for title, body in st.session_state.aa_sent:
+                st.markdown(f"**{title}**")
+                st.code(body[:6000], language="json")
+
+
 # ---------- 사이드바 ----------
 with st.sidebar:
     st.subheader("📊 자동 데이터 분석기")
@@ -261,7 +615,7 @@ with st.sidebar:
     st.caption(f"AI 해석: {'켜짐 · ' + why if ok else '꺼짐 (' + why + ') — 규칙 기반으로 동작'}")
     use_ai = st.toggle("AI 사용", value=ok, disabled=not ok,
                        help="민감한 자료는 끄면 규칙 기반으로만 분석합니다. 켜져 있어도 원본 행은 보내지 않습니다.")
-    files = st.file_uploader("엑셀·CSV (여러 개 가능)", type=["xlsx", "xlsm", "xls", "csv", "tsv"],
+    files = st.file_uploader("엑셀·CSV (여러 개 가능)", type=["xlsx", "xlsm", "xls", "csv", "tsv", "duckdb"],
                              accept_multiple_files=True)
     # 로컬 전용: samples/ 폴더가 있으면 바로 불러오기 (레포에는 올리지 않음)
     if SAMPLES.exists() and not files:
@@ -272,6 +626,22 @@ with st.sidebar:
 if not files:
     st.header("파일을 올려 주세요")
     st.markdown("양식은 자유입니다. 같은 양식 파일 여러 개(예: 지난달·이번 달)는 자동으로 합치고 기간 비교도 합니다.")
+    st.stop()
+
+# 운영 성과 관리 '주간 분석 패키지'는 전용 화면으로
+hists = [f for f in files if f.name.lower().endswith(".duckdb")]
+files = [f for f in files if not f.name.lower().endswith(".duckdb")]
+packs = [f for f in files if f.name.lower().endswith(".xlsx") and is_pack_cached(f.name, f.getvalue())]
+if packs:
+    pi = len(packs) - 1 if len(packs) > 1 else 0
+    if len(packs) > 1:
+        st.caption("패키지 여러 개는 분석 마트에 모두 쌓이고, 고른 패키지의 기준 주로 분석합니다.")
+        pi = st.radio("기준 패키지", range(len(packs)), index=pi, format_func=lambda i: packs[i].name, horizontal=True, key="aa_pack")
+    render_weekly(packs[pi], use_ai, packs, hists)
+    st.stop()
+if hists and not files:
+    st.header("분석 이력만 올라왔습니다")
+    st.markdown("이번 주 **주간 분석 패키지(.xlsx)** 를 같이 올려 주세요. 이력은 패키지와 합쳐서 판정합니다.")
     st.stop()
 
 # ---------- 1. 진단 ----------

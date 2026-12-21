@@ -8,3 +8,4 @@ matplotlib>=3.8
 fpdf2>=2.8
 xlrd>=2.0
 lxml>=5.0
+duckdb>=1.1
