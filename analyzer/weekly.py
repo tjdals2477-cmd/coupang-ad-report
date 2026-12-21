@@ -31,6 +31,13 @@ QUESTIONS = {
     "W4": "어느 상품에 집중하고, 어느 상품을 손봐야 하나?",
 }
 ID_COLS = ["등록상품ID", "옵션ID", "SKU ID", "이카운트 코드", "품목ID"]
+# 원가마스터 '관리 제외 옵션' 시트에 넣은 옵션은 운영 성과 관리가 이 품목ID 하나로 묶어 보냄(원가 없음).
+# 계정 합계(01_계정)에는 그대로 들어가지만, 상품 단위 분석에서는 빼서 '원가 미연결'·적자 경보가 뜨지 않게 함.
+EXCLUDED_ITEM = "m:__ex"
+
+
+def is_excluded(key: pd.Series) -> pd.Series:
+    return key.astype(str).str.endswith("|" + EXCLUDED_ITEM)
 
 
 @dataclass
@@ -169,6 +176,7 @@ def items(p: Pack) -> pd.DataFrame:
     s = p.sheets["02_상품"].copy()
     t = p.sheets["03_트래픽"].copy()
     s["key"], t["key"] = item_key(s), item_key(t)
+    s, t = s[~is_excluded(s["key"])], t[~is_excluded(t["key"])]
     sc = ["판매가매출", "순매출", "판매량", "주문수", "원가", "판매수수료", "물류비", "공헌이익", "광고비", "광고전환매출", "광고후이익", "마케팅비"]
     tc = ["방문자", "조회", "장바구니", "주문"]
     if "마케팅비" not in s:  # 예전 패키지 (외부 마케팅비 열 없음)

@@ -77,3 +77,27 @@ def test_marketing_cost_reduces_item_profit():
     assert x["mk4"] > 0 and x["p4"] < 0
     assert any(q["p"] in ("마케팅비 미회수", "광고 후 적자", "팔수록 손해") for q in x["problems"])
     m.close()
+
+
+@pytest.mark.skipif(not SAMPLES, reason="samples 패키지 없음")
+def test_cost_master_excluded_bucket_dropped():
+    """원가마스터 '관리 제외 옵션'(품목ID m:__ex)은 상품 분석·P1에서 빠지고 계정 합계는 그대로."""
+    import io
+    import pandas as pd
+    sh = pd.read_excel(SAMPLES[0], sheet_name=None, dtype=str)
+    for k in ("02_상품", "03_트래픽"):
+        s = sh[k]
+        top = pd.to_numeric(s.get("판매가매출", s.get("조회")), errors="coerce").groupby(s["상품명"]).sum().idxmax()
+        s.loc[s["상품명"] == top, ["품목ID", "상품명"]] = [weekly.EXCLUDED_ITEM, "관리 제외 옵션 (원가마스터 · 원가 없음)"]
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf) as w:
+        for k, v in sh.items():
+            v.to_excel(w, sheet_name=k, index=False)
+    p = weekly.load_pack(buf.getvalue())
+    assert not weekly.items(p)["key"].str.endswith("|" + weekly.EXCLUDED_ITEM).any()
+    m = mart.build([("x", p)], [])
+    accts = m.q("SELECT DISTINCT account FROM fact_item_week")["account"].tolist()
+    wk = m.q("SELECT max(week_start) FROM fact_item_week").iloc[0, 0]
+    d = portfolio.p1_portfolio(m, wk, accts).data
+    assert not d["item_key"].str.endswith("|" + weekly.EXCLUDED_ITEM).any()
+    m.close()

@@ -15,7 +15,7 @@ import pandas as pd
 import plotly.graph_objects as go
 
 from .mart import Mart
-from .weekly import _short
+from .weekly import _short, is_excluded
 from .recipes import C_BAD, C_GOOD, C_LIGHT, C_MAIN, C_MID, C_WARN, Result, _fail, _layout, _man, extremes, rank_bars, text_pos
 
 QUESTION = "이번 주 어느 상품에 집중하고, 어느 상품을 손보거나 정리하나?"
@@ -100,6 +100,7 @@ LABELS = {"히어로 경보": 3, "축소·정리": 2, "육성": 2, "히어로 �
 
 def features(m: Mart, as_of, accounts: list[str]) -> tuple[pd.DataFrame, int]:
     d = m.q(FEATURE_SQL, [str(as_of), accounts, accounts, accounts])
+    d = d[~is_excluded(d["item_key"])].reset_index(drop=True)  # 원가마스터 관리 제외 옵션
     nw = len([w for w in m.weeks(accounts) if w <= pd.to_datetime(as_of).date()])
     nprev = max(min(nw - 1, 4), 1)
     n4 = min(nw, 4)
@@ -157,7 +158,7 @@ def problems(r, cvr_med: float) -> list[dict]:
     cm = r["cm4"] if _f(r["cm4"]) and r["cm4"] > 0 else 0.2
     n4w = max(r["n4w"], 1)
     if not r["cost_known"] and r["s4"] > 0:
-        out.append(dict(p="원가 미연결", impact=0, fix="운영 성과 관리에서 원가(이카운트 코드) 연결", check="원가 연결 후 이익 판정"))
+        out.append(dict(p="원가 미연결", impact=0, fix="원가마스터 '옵션 원가'에 옵션 추가(원가 키·대표 코드·구성 수량) → 운영 성과 관리에 다시 올리기 · 안 파는 옵션은 '관리 제외 옵션' 시트로", check="원가 연결 후 이익 판정"))
     mk = r.get("mk4", 0) or 0
     if r["cost_known"] and r["p4"] < 0:
         loss = -r["p4"] / n4w
