@@ -27,7 +27,7 @@ CATALOG = {
 QUESTIONS = {
     "W1": "지난주는 전주·평균보다 좋았나, 나빴나?",
     "W2": "어느 비용이 이익을 깎았나?",
-    "W3": "매출 변화는 유입·전환·객단가 중 어디서 왔고, 어느 상품이 만들었나?",
+    "W3": "매출 변화는 유입·전환·주문당 결제액 중 어디서 왔고, 어느 상품이 만들었나?",
     "W4": "어느 상품에 집중하고, 어느 상품을 손봐야 하나?",
 }
 ID_COLS = ["등록상품ID", "옵션ID", "SKU ID", "이카운트 코드", "품목ID"]
@@ -134,7 +134,7 @@ def acct_total(p: Pack) -> pd.DataFrame:
     full = a.groupby("주차순번")["영업이익"].apply(lambda s: s.notna().all())
     g.loc[~g["주차순번"].map(full).fillna(False), ["영업이익", "디스플레이·기타"]] = np.nan
     g["구매전환율"] = g["인사이트주문"] / g["조회"].replace(0, np.nan)
-    g["객단가"] = g["판매가매출"] / g["인사이트주문"].replace(0, np.nan)
+    g["주문당 결제액"] = g["판매가매출"] / g["인사이트주문"].replace(0, np.nan)
     g["광고비율"] = g["광고비"] / g["판매가매출"].replace(0, np.nan)
     g["공헌이익률"] = g["공헌이익"] / g["순매출"].replace(0, np.nan)
     g["광고후이익률"] = g["광고후이익"] / g["순매출"].replace(0, np.nan)
@@ -230,7 +230,7 @@ def w1_summary(p: Pack) -> Result:
     avg = past.mean(numeric_only=True) if len(past) else None
     navg = len(past)
     rows, facts = [], {"기준주": p.base, "비교주수": navg}
-    spec = KPI + [("구매전환율", "구매전환율", "ratio"), ("객단가", "객단가", "won"), ("광고비율", "광고비율", "ratio"),
+    spec = KPI + [("구매전환율", "구매전환율", "ratio"), ("주문당 결제액", "주문당 결제액", "won"), ("광고비율", "광고비율", "ratio"),
                   ("광고 후 이익률", "광고후이익률", "ratio")]
     for name, col, kind in spec:
         cur = b.get(col, np.nan)
@@ -241,7 +241,7 @@ def w1_summary(p: Pack) -> Result:
             facts[name] = {"기준주": round(cur * 100, 2) if pd.notna(cur) else None, "전주대비_pp": None if pd.isna(pvv) or pd.isna(cur) else round((cur - pvv) * 100, 2),
                            "평균대비_pp": None if pd.isna(av) or pd.isna(cur) else round((cur - av) * 100, 2)}
         else:
-            show = (f"{cur:,.0f}원" if col == "객단가" and pd.notna(cur) else _man(cur)) if kind == "won" else ("-" if pd.isna(cur) else f"{cur:,.0f}")
+            show = (f"{cur:,.0f}원" if col == "주문당 결제액" and pd.notna(cur) else _man(cur)) if kind == "won" else ("-" if pd.isna(cur) else f"{cur:,.0f}")
             row = [name, show, _sgn(_chg(cur, pvv)), _sgn(_chg(cur, av))]
             facts[name] = {"기준주": None if pd.isna(cur) else round(float(cur)), "전주대비": None if pd.isna(_chg(cur, pvv)) else round(_chg(cur, pvv) * 100, 1),
                            "평균대비": None if pd.isna(_chg(cur, av)) else round(_chg(cur, av) * 100, 1)}
@@ -279,7 +279,7 @@ def w1_summary(p: Pack) -> Result:
     if pv is not None and b["광고후이익"] < pv["광고후이익"] and b["판매가매출"] >= pv["판매가매출"]:
         actions.append("매출은 늘었는데 광고 후 이익이 줄었습니다. W2에서 늘어난 비용 항목을 먼저 보세요.")
     if pv is not None and b["판매가매출"] < pv["판매가매출"]:
-        actions.append("매출 감소 원인은 W3(유입·전환·객단가)에서 상품 단위로 확인하세요.")
+        actions.append("매출 감소 원인은 W3(유입·전환·주문당 결제액)에서 상품 단위로 확인하세요.")
     caution = " ".join(p.notes)
     if pv is not None and pd.notna(b["디스플레이·기타"]) and pd.notna(pv["디스플레이·기타"]) and pv["디스플레이·기타"] > 0 \
             and b["디스플레이·기타"] < pv["디스플레이·기타"] * 0.5:
@@ -360,7 +360,7 @@ def w2_pnl(p: Pack) -> Result:
 
 
 def _main_cause(e, delta) -> str:
-    names = ["유입", "전환", "객단가"]
+    names = ["유입", "전환", "주문당 결제액"]
     return names[int(np.argmin(e))] if delta < 0 else names[int(np.argmax(e))]
 
 
@@ -386,7 +386,7 @@ def w3_cause(p: Pack, n: int = 8) -> Result:
     (v0, c0, a0), (v1, c1, a1) = vca(pv), vca(b)
     ev, ec, ea = shapley3(v0, c0, a0, v1, c1, a1)
     model0, model1 = v0 * c0 * a0, v1 * c1 * a1
-    fig = go.Figure(go.Waterfall(x=[f"{p.prev} 매출", "유입(조회)", "전환율", "객단가", f"{p.base} 매출"], measure=["absolute", "relative", "relative", "relative", "total"],
+    fig = go.Figure(go.Waterfall(x=[f"{p.prev} 매출", "유입(조회)", "전환율", "주문당 결제액", f"{p.base} 매출"], measure=["absolute", "relative", "relative", "relative", "total"],
                                  y=[model0, ev, ec, ea, model1], text=[_man(model0), _won(ev), _won(ec), _won(ea), _man(model1)], textposition="outside",
                                  increasing=dict(marker=dict(color=C_GOOD)), decreasing=dict(marker=dict(color=C_BAD)),
                                  totals=dict(marker=dict(color=C_MAIN)), connector=dict(line=dict(color=C_MID, width=1))))
@@ -421,7 +421,7 @@ def w3_cause(p: Pack, n: int = 8) -> Result:
         elif s1 == 0:
             main = "판매 없음"
         rows.append({"key": k, "계정": m["계정"], "상품명": m["상품명"], "ID": _ids(m), "전주 매출": s0, "기준 주 매출": s1, "변화": s1 - s0,
-                     "유입 효과": e[0], "전환 효과": e[1], "객단가 효과": e[2], "주원인": main,
+                     "유입 효과": e[0], "전환 효과": e[1], "주문당 결제액 효과": e[2], "주원인": main,
                      "조회 전→후": f"{q['0'][0]:,.0f} → {q['1'][0]:,.0f}", "전환율 전→후": f"{_pct(q['0'][1], 1)} → {_pct(q['1'][1], 1)}"})
     d = pd.DataFrame(rows)
     if d.empty:
@@ -429,10 +429,10 @@ def w3_cause(p: Pack, n: int = 8) -> Result:
     down = d.sort_values("변화").head(n)
     up = d.sort_values("변화", ascending=False).head(n)
     tot = b["판매가매출"] - pv["판매가매출"]
-    eff = {"유입": ev, "전환": ec, "객단가": ea}
+    eff = {"유입": ev, "전환": ec, "주문당 결제액": ea}
     top = _main_cause((ev, ec, ea), tot)
     other = [k for k in eff if k != top and (eff[k] > 0) != (tot > 0) and abs(eff[k]) > abs(tot) * 0.2]
-    summary = [f"매출 {_won(tot)} = 유입 {_won(ev)} · 전환 {_won(ec)} · 객단가 {_won(ea)}",
+    summary = [f"매출 {_won(tot)} = 유입 {_won(ev)} · 전환 {_won(ec)} · 주문당 결제액 {_won(ea)}",
                f"가장 크게 {'깎은' if tot < 0 else '올린'} 요인은 {top}({_won(eff[top])})"
                + (f", 반대로 {'·'.join(other)} 효과 {_won(sum(eff[k] for k in other))}이 일부를 메웠습니다." if other else "입니다.")]
     if len(down) and down["변화"].iloc[0] < 0:
@@ -441,17 +441,17 @@ def w3_cause(p: Pack, n: int = 8) -> Result:
     if len(up) and up["변화"].iloc[0] > 0:
         x = up.iloc[0]
         summary.append(f"가장 많이 늘어난 상품: {x['상품명'][:30]} {_won(x['변화'])} (주원인 {x['주원인']})")
-    hint = {"유입": "광고 노출·검색 순위·품절 여부", "전환": "가격 경쟁·리뷰·쿠폰 종료·아이템위너", "객단가": "묶음 옵션 비중·할인"}
+    hint = {"유입": "광고 노출·검색 순위·품절 여부", "전환": "가격 경쟁·리뷰·쿠폰 종료·아이템위너", "주문당 결제액": "묶음 옵션 비중·할인"}
     actions = [f"{r['상품명'][:32]}: {r['주원인']} 감소 → {hint.get(r['주원인'], '판매 상태 확인')}"
                for _, r in down.iterrows() if r["변화"] < 0][:3]
-    facts = {"매출변화": round(tot), "유입효과": round(ev), "전환효과": round(ec), "객단가효과": round(ea),
-             "조회": [round(v0), round(v1)], "전환율": [round(c0 * 100, 2), round(c1 * 100, 2)], "객단가": [round(a0), round(a1)],
+    facts = {"매출변화": round(tot), "유입효과": round(ev), "전환효과": round(ec), "주문당 결제액효과": round(ea),
+             "조회": [round(v0), round(v1)], "전환율": [round(c0 * 100, 2), round(c1 * 100, 2)], "주문당 결제액": [round(a0), round(a1)],
              "감소상위": down[["상품명", "변화", "주원인"]].round(0).to_dict("records"),
              "증가상위": up[["상품명", "변화", "주원인"]].round(0).to_dict("records")}
     show = pd.concat([down.assign(구분="감소"), up.assign(구분="증가")]).drop_duplicates("key")
-    show = show[["구분", "계정", "상품명", "ID", "전주 매출", "기준 주 매출", "변화", "유입 효과", "전환 효과", "객단가 효과", "주원인", "조회 전→후", "전환율 전→후"]]
-    caution = "매출 = 조회 × 전환율(주문÷조회) × 객단가(매출÷주문)로 나눈 값입니다. 유입 추정 주가 있으면 상품 단위 효과는 참고용입니다." if p.notes else \
-        "매출 = 조회 × 전환율(주문÷조회) × 객단가(매출÷주문)로 나눈 값입니다."
+    show = show[["구분", "계정", "상품명", "ID", "전주 매출", "기준 주 매출", "변화", "유입 효과", "전환 효과", "주문당 결제액 효과", "주원인", "조회 전→후", "전환율 전→후"]]
+    caution = "매출 = 조회 × 전환율(주문÷조회) × 주문당 결제액(매출÷주문)로 나눈 값입니다. 유입 추정 주가 있으면 상품 단위 효과는 참고용입니다." if p.notes else \
+        "매출 = 조회 × 전환율(주문÷조회) × 주문당 결제액(매출÷주문)로 나눈 값입니다."
     return Result("W3", QUESTIONS["W3"], f"{p.prev} → {p.base} 매출 변화", fig, show.reset_index(drop=True), facts, summary, actions, caution,
                   sheets={"W3_상품별변화": d.sort_values("변화")})
 

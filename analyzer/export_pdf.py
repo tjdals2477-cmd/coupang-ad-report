@@ -148,7 +148,7 @@ def _chart(r) -> bytes | None:
         y = np.arange(len(d))
         neg = np.zeros(len(d))
         pos = np.zeros(len(d))
-        for k in ("유입(노출)", "전환(상세페이지)", "객단가"):
+        for k in ("유입(노출)", "전환(상세페이지)", "주문당 결제액"):
             v = d[k].to_numpy(dtype=float)
             left = np.where(v < 0, neg, pos)
             ax.barh(y, v, left=left, color=CAUSE_COLOR[k], height=0.6, label=k)
@@ -247,8 +247,8 @@ def _weekly_chart(r) -> bytes | None:
         return _png(_barh(t["항목"].tolist(), vals, C_BAD, lambda v: f"{v:.1f}%"))
     if r.key == "W3":
         f = r.facts
-        lab = ["유입", "전환", "객단가"]
-        val = [f["유입효과"], f["전환효과"], f["객단가효과"]]
+        lab = ["유입", "전환", "주문당 결제액"]
+        val = [f["유입효과"], f["전환효과"], f["주문당 결제액효과"]]
         fig, ax = plt.subplots(figsize=(7.2, 2.4))
         y = np.arange(3)
         ax.barh(y, val, color=[C_GOOD if v >= 0 else C_BAD for v in val], height=0.55)

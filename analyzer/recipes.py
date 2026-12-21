@@ -467,12 +467,12 @@ def r4_period(df: pd.DataFrame, s: Schema, kind: str = "quantity", n: int = 15) 
                   "증감률 ±20% 기준으로 성장/하락을 나눴습니다.", {f"기간비교_{metric_name(s, kind)}": table})
 
 
-# ---------- R5 매출 감소 원인 (유입 · 전환 · 객단가) ----------
-CAUSE_COLOR = {"유입(노출)": C_MAIN, "전환(상세페이지)": C_BAD, "객단가": C_MID}
+# ---------- R5 매출 감소 원인 (유입 · 전환 · 주문당 결제액) ----------
+CAUSE_COLOR = {"유입(노출)": C_MAIN, "전환(상세페이지)": C_BAD, "주문당 결제액": C_MID}
 CAUSE_ACTION = {
     "유입(노출)": "검색 순위·광고 노출·아이템위너·품절 여부 확인",
     "전환(상세페이지)": "상세페이지 첫 화면·가격 비교·리뷰·옵션 구성 점검",
-    "객단가": "할인·쿠폰 변화, 싼 옵션 쏠림 여부 확인",
+    "주문당 결제액": "할인·쿠폰 변화, 싼 옵션 쏠림 여부 확인",
     "판매 중단": "품절·판매중지·노출 제외 여부부터 확인",
     "아이템위너": "같은 상품 경쟁 판매자 가격·배송 확인, 위너 회복(가격·로켓그로스)",
 }
@@ -571,18 +571,18 @@ def r5_drop_cause(df: pd.DataFrame, s: Schema, n: int = 8) -> Result:
             row["최근 아이템위너"] = wr.loc[name, b] if b in wr else np.nan
         d = R1 - R0
         if V1 == 0:
-            parts, row["주원인"] = {"유입(노출)": d, "전환(상세페이지)": 0.0, "객단가": 0.0}, "판매 중단"
+            parts, row["주원인"] = {"유입(노출)": d, "전환(상세페이지)": 0.0, "주문당 결제액": 0.0}, "판매 중단"
         elif V0 == 0 or O0 == 0:
-            parts, row["주원인"] = {"유입(노출)": 0.0, "전환(상세페이지)": 0.0, "객단가": d}, "판단 어려움(이전 주문 0)"
+            parts, row["주원인"] = {"유입(노출)": 0.0, "전환(상세페이지)": 0.0, "주문당 결제액": d}, "판단 어려움(이전 주문 0)"
         elif O1 == 0 or R1 <= 0:  # 주문 0 또는 취소로 순매출 0 이하: 조회 감소분만큼은 유입, 나머지는 전환
             tv = max(d, R0 * (V1 / V0 - 1)) if V1 < V0 else 0.0
-            parts = {"유입(노출)": tv, "전환(상세페이지)": d - tv, "객단가": 0.0}
+            parts = {"유입(노출)": tv, "전환(상세페이지)": d - tv, "주문당 결제액": 0.0}
             row["주원인"] = min(parts, key=parts.get)
         else:
             lv, lc, lp = np.log(V1 / V0), np.log((O1 / V1) / (O0 / V0)), np.log((R1 / O1) / (R0 / O0))
             tot = lv + lc + lp
             parts = {k: d * v / tot if tot else 0.0
-                     for k, v in {"유입(노출)": lv, "전환(상세페이지)": lc, "객단가": lp}.items()}
+                     for k, v in {"유입(노출)": lv, "전환(상세페이지)": lc, "주문당 결제액": lp}.items()}
             row["주원인"] = min(parts, key=parts.get)
         row.update(parts)
         bk = bulk_check(df, s, name, a, b) if row["주원인"] not in ("판매 중단",) else None
@@ -612,7 +612,7 @@ def r5_drop_cause(df: pd.DataFrame, s: Schema, n: int = 8) -> Result:
     ids = id_map(df, s)
     cd = [id_line(ids, x) + str(x) for x in top[s.group]]
     fig = go.Figure()
-    for k in ("유입(노출)", "전환(상세페이지)", "객단가"):
+    for k in ("유입(노출)", "전환(상세페이지)", "주문당 결제액"):
         fig.add_trace(go.Bar(y=lab, x=top[k], name=k, orientation="h", marker=dict(color=CAUSE_COLOR[k], cornerradius=6),
                              customdata=cd, hovertemplate=f"%{{customdata}}<br>{k}: %{{x:,.0f}}원<extra></extra>"))
     _layout(fig, 110 + 42 * len(top), showlegend=True, barmode="relative", legend=dict(orientation="h", y=1.08))
@@ -620,7 +620,7 @@ def r5_drop_cause(df: pd.DataFrame, s: Schema, n: int = 8) -> Result:
     fig.update_xaxes(title="매출 감소액을 원인별로 나눈 값(원)")
     counts = t["주원인"].value_counts().to_dict()
     tot_drop = t["매출 증감"].sum()
-    by_cause = {k: float(t[k].sum()) for k in ("유입(노출)", "전환(상세페이지)", "객단가")}
+    by_cause = {k: float(t[k].sum()) for k in ("유입(노출)", "전환(상세페이지)", "주문당 결제액")}
     main = min(by_cause, key=by_cause.get)
     summary = [f"매출이 줄어든 {len(t)}개 상품, 합계 {fmt(-tot_drop, 'amount')} 감소.",
                f"감소액의 {by_cause[main] / tot_drop:.0%}가 {main} 때문입니다." if tot_drop else ""]
@@ -652,7 +652,7 @@ def r5_drop_cause(df: pd.DataFrame, s: Schema, n: int = 8) -> Result:
             why = f"조회 {x['이전 조회']:,.0f}→{x['최근 조회']:,.0f}" + (f" ({x['조회 증감률']:+.0%})" if pd.notna(x["조회 증감률"]) else "")
         elif c == "전환(상세페이지)":
             why = f"구매전환율 {_pp(x['이전 전환율'], x['최근 전환율'])}"
-        elif c == "객단가":
+        elif c == "주문당 결제액":
             why = f"주문당 매출 {_man(x['이전 주문당 매출'])}→{_man(x['최근 주문당 매출'])}"
         elif c == BULK:
             why = bulk_why(x["_bulk"])
@@ -670,7 +670,7 @@ def r5_drop_cause(df: pd.DataFrame, s: Schema, n: int = 8) -> Result:
                       "핵심 근거": why, "함께 볼 숫자": " · ".join(more), "할 일": act})
     diag = pd.DataFrame(drows)
     return Result("R5", q, f"매출 감소 원인 — {a} vs {b}", fig, top[keep], facts, [x for x in summary if x], acts, caution,
-                  {"감소원인_분해": t[[c for c in keep + ["유입(노출)", "전환(상세페이지)", "객단가"] if c in t]], "품목별_진단": diag},
+                  {"감소원인_분해": t[[c for c in keep + ["유입(노출)", "전환(상세페이지)", "주문당 결제액"] if c in t]], "품목별_진단": diag},
                   diag=diag)
 
 
@@ -682,7 +682,7 @@ VERDICT_ACTION = {
     "광고 클릭률 하락": "광고는 노출되는데 덜 눌림 → 썸네일·가격·리뷰 수 등 검색결과 경쟁력 점검",
     "자연 검색 유입 감소": "검색 순위 점검: 상품명 키워드·리뷰 수·판매량 지수, 경쟁 상품 신규 진입 확인",
     "상세페이지·가격(전환)": "썸네일·첫 화면·가격 비교·리뷰·옵션 구성 점검 (유입은 유지됨)",
-    "객단가·기타": "할인·쿠폰, 싼 옵션 쏠림 확인",
+    "주문당 결제액·기타": "할인·쿠폰, 싼 옵션 쏠림 확인",
     BULK: BULK_ACTION,
 }
 VERDICT_COLOR = {"광고 클릭": C_MAIN, "자연 조회": "#7CC4F2"}
@@ -734,7 +734,7 @@ def r7_ads_cause(df: pd.DataFrame, s: Schema, n: int = 10, linked=None) -> Resul
         elif pd.notna(cvr0) and pd.notna(cvr1) and cvr1 <= cvr0 * 0.8:
             v = "상세페이지·가격(전환)"
         else:
-            v = "객단가·기타"
+            v = "주문당 결제액·기타"
         rows.append({s.group: name, "판정": v, "매출 증감": R1 - R0, "이전 매출": R0, "최근 매출": R1,
                      "조회 증감": dv, "광고 클릭 증감": C1 - C0, "자연 조회 증감": dv - (C1 - C0),
                      "참고": "광고 클릭>조회(추정 불확실)" if (C0 > V0 or C1 > V1) else "",
@@ -980,7 +980,7 @@ def suggest(df: pd.DataFrame, s: Schema, linked=None) -> list[dict]:
         out.append(dict(recipe="R3", kind=None, question="많이 팔리는 상품 vs 비싸게 팔리는 상품 (4칸 지도)", reason="옵션 수와 상관없이 모든 상품 비교."))
     if s.period and df[s.period].nunique() >= 2 and s.amount and s.views and s.orders:
         out.append(dict(recipe="R5", kind=None, question="매출이 줄어든 상품은 노출 문제인가, 상세페이지 문제인가?",
-                        reason="조회·전환율·객단가로 감소 원인을 나눕니다."))
+                        reason="조회·전환율·주문당 결제액으로 감소 원인을 나눕니다."))
     if s.period and df[s.period].nunique() >= 2:
         out.append(dict(recipe="R4", kind="quantity" if s.quantity else "amount",
                         question="지난 기간보다 늘어난/줄어든 상품은?", reason=f"기간 {df[s.period].nunique()}개."))

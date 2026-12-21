@@ -37,4 +37,4 @@ def test_real_pack_smoke():
     assert [r.key for r in rs] == ["W1", "W2", "W3", "W4"]
     assert all(r.ok for r in rs), [r.summary for r in rs if not r.ok]
     f = rs[2].facts
-    assert abs(f["유입효과"] + f["전환효과"] + f["객단가효과"] - f["매출변화"]) <= max(5, abs(f["매출변화"]) * 0.01)
+    assert abs(f["유입효과"] + f["전환효과"] + f["주문당 결제액효과"] - f["매출변화"]) <= max(5, abs(f["매출변화"]) * 0.01)

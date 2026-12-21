@@ -116,7 +116,7 @@ def stat_card(k: str, items: list[tuple[str, str]]) -> str:
 
 BADGE = {"대량 주문": ("#FFF4D6", "#7A5A00"), "판매 중단": ("#F1EFE8", "#444441"), "아이템위너": ("#FAECE7", "#993C1D"), "광고": ("#E3F0FC", "#185FA5"),
          "유입": ("#E3F0FC", "#185FA5"), "자연": ("#E1F5EE", "#0F6E56"), "상세": ("#FCEFD9", "#854F0B"),
-         "전환": ("#FCEFD9", "#854F0B"), "객단가": ("#EEEDFE", "#3C3489")}
+         "전환": ("#FCEFD9", "#854F0B"), "주문당 결제액": ("#EEEDFE", "#3C3489")}
 
 
 def diag_html(d: pd.DataFrame) -> str:
@@ -509,7 +509,7 @@ def render_weekly(f, use_ai: bool, packs=(), hists=()) -> None:
     c[2].markdown(stat_card("광고", [("광고비", _man(b["광고비"])), ("광고비율", weekly._pct(b["광고비율"])), ("전주 대비", chg("광고비"))]),
                   unsafe_allow_html=True)
     c[3].markdown(stat_card("유입 · 전환", [("조회", f"{b['조회']:,.0f}"), ("전환율", weekly._pct(b["구매전환율"], 2)),
-                                          ("객단가", f"{b['객단가']:,.0f}" if pd.notna(b["객단가"]) else "-")]), unsafe_allow_html=True)
+                                          ("주문당 결제액", f"{b['주문당 결제액']:,.0f}" if pd.notna(b["주문당 결제액"]) else "-")]), unsafe_allow_html=True)
 
     ok = [r for r in results if r.ok] + ([p1] if p1 is not None and p1.ok else [])
     t = None
