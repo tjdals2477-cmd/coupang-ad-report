@@ -66,7 +66,30 @@ def _barh(labels, values, color, fmt_fn, height=None):
     return fig
 
 
+def _signed_barh(labels, values) -> bytes:
+    """고정 질문용: 음수·양수가 섞여도 되는 가로 막대."""
+    lab = [str(x).replace("\u200b", "")[:24] for x in labels][:12]
+    val = [0.0 if v is None or v != v else float(v) for v in values][:12]
+    fig, ax = plt.subplots(figsize=(7.2, 0.42 * len(lab) + 0.8))
+    y = np.arange(len(lab))
+    ax.barh(y, val, color=[C_GOOD if v >= 0 else C_BAD for v in val], height=0.6)
+    ax.set_yticks(y, lab)
+    ax.invert_yaxis()
+    ax.grid(axis="y", visible=False)
+    ax.axvline(0, color="#9AA9BC", lw=1)
+    big = max(abs(v) for v in val) if val else 1
+    for i, v in enumerate(val):
+        ax.text(v, i, f" {v / 10000:,.1f}만 " if big >= 10000 else f" {v:,.0f} ", va="center", ha="left" if v >= 0 else "right", fontsize=9, color="#1E3A52")
+    lo, hi = min(val + [0]), max(val + [0])
+    pad = (hi - lo or 1) * 0.2
+    ax.set_xlim(lo - (pad if lo < 0 else 0), hi + (pad if hi > 0 or lo == 0 else 0))
+    ax.set_xticks([])
+    return _png(fig)
+
+
 def _chart(r) -> bytes | None:
+    if getattr(r, "bars", None):
+        return _signed_barh(r.bars[0], r.bars[1])
     t = r.table
     if r.key == "A1":  # 캠페인 ROAS + 손익분기선
         sn = short_names(t["캠페인"].tolist(), 22)
@@ -416,12 +439,13 @@ def build(results, interp: dict, meta: dict) -> bytes:
                 for _, row in tab.iterrows():
                     table.row([str(row[c]).replace(chr(0x2212), "-") for c in cols])
             continue
-        tab = r.table.head(12)
+        fixed = getattr(r, "bars", None) is not None      # 고정 질문 표: 글이 길어 숫자 칸이 좁아지지 않게
+        tab = r.table.head(10 if fixed else 12)
         cols = list(tab.columns)[:7]
         if len(tab) and cols:
             cells = [[_cell(row[c], str(c)) for c in cols] for _, row in tab.iterrows()]
             wl = lambda s: sum(1.7 if ord(ch) > 0x1100 else 1 for ch in s)  # noqa: E731 한글은 더 넓게
-            widths = [min(max([wl(str(c))] + [wl(x[i]) for x in cells]), 40) + 2 for i, c in enumerate(cols)]
+            widths = [min(max([wl(str(c))] + [wl(x[i]) for x in cells]), 24 if fixed else 40) + (4 if fixed else 2) for i, c in enumerate(cols)]
             text_cols = [all(not ch.isdigit() for ch in x[i][:2]) for i in range(len(cols)) for x in cells[:1]]
             pdf.set_font("ko", size=7.5)
             pdf.set_text_color(*INK)

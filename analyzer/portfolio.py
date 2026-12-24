@@ -98,8 +98,14 @@ GROUP BY f.item_key
 LABELS = {"히어로 경보": 3, "축소·정리": 2, "육성": 2, "히어로 지키기": 0, "발굴": 1, "개선": 1, "유지": 0}
 
 
-def features(m: Mart, as_of, accounts: list[str]) -> tuple[pd.DataFrame, int]:
+def features(m: Mart, as_of, accounts: list[str], ad4: pd.DataFrame | None = None) -> tuple[pd.DataFrame, int]:
+    """ad4: 상품별 최근 4주 광고 손익(분석기용 파일 A_상품). 있으면 기준 주 한 주치 광고 손익 대신 쓴다."""
     d = m.q(FEATURE_SQL, [str(as_of), accounts, accounts, accounts])
+    if ad4 is not None and len(ad4):
+        cols = [c for c in ad4.columns if c != "item_key"]
+        x = ad4.set_index("item_key")[cols].reindex(d["item_key"])
+        for c in cols:
+            d[c] = x[c].to_numpy()
     d = d[~is_excluded(d["item_key"])].reset_index(drop=True)  # 원가마스터 관리 제외 옵션
     nw = len([w for w in m.weeks(accounts) if w <= pd.to_datetime(as_of).date()])
     nprev = max(min(nw - 1, 4), 1)
@@ -391,8 +397,8 @@ def _p1_fig(v: pd.DataFrame, d: pd.DataFrame, label_all: bool) -> go.Figure:
     return fig
 
 
-def p1_portfolio(m: Mart, as_of, accounts: list[str], scope: str = "") -> Result:
-    d, nw = features(m, as_of, accounts)
+def p1_portfolio(m: Mart, as_of, accounts: list[str], scope: str = "", ad4: pd.DataFrame | None = None) -> Result:
+    d, nw = features(m, as_of, accounts, ad4)
     if d.empty or d["s4"].sum() <= 0:
         return _fail("P1", QUESTION, "상품 매출 자료가 없습니다.")
     d = decide(d)

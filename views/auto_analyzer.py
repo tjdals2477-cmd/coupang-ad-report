@@ -12,9 +12,9 @@ import pandas as pd
 import streamlit as st
 
 from analyzer.recipes import _man
-from analyzer import ad_deep, ai, combine, export_excel, export_pdf, formats, link, loader, mart, portfolio, profiler, recipes, weekly
+from analyzer import ad_deep, ai, combine, export_excel, export_pdf, formats, link, loader, mart, parts, portfolio, profiler, recipes, weekly
 
-APP_VERSION = "0.4.0"
+APP_VERSION = "0.5.0"
 st.markdown("""<style>
 .card{background:#fff;border:1px solid #D3E8F7;border-radius:20px;padding:14px 18px;margin:4px 0;
       box-shadow:0 2px 12px rgba(46,143,216,.07);height:118px;display:flex;flex-direction:column;justify-content:center;overflow:hidden}
@@ -284,11 +284,6 @@ def render_ad_deep(ad_groups, use_ai: bool) -> None:
 
 
 # ---------- 주간 심층 분석 (운영 성과 관리 패키지) ----------
-@st.cache_data(show_spinner="주간 분석 패키지 읽는 중…", ttl=3600, max_entries=8)
-def is_pack_cached(name: str, data: bytes) -> bool:
-    return weekly.is_pack(data)
-
-
 @st.cache_data(show_spinner="주간 분석 패키지 읽는 중…", ttl=3600, max_entries=8)
 def pack_cached(name: str, data: bytes):
     p = weekly.load_pack(data)
@@ -608,6 +603,165 @@ def render_weekly(f, use_ai: bool, packs=(), hists=()) -> None:
                 st.code(body[:6000], language="json")
 
 
+# ---------- 고정 질문 15개 (운영 성과 관리 '분석기용 받기') ----------
+@st.cache_data(show_spinner=False, ttl=3600, max_entries=32)
+def file_kind(name: str, data: bytes) -> tuple[str, str]:
+    """('pack'|'part'|'view'|'', 보기용 엑셀이면 어느 탭인지)"""
+    if not name.lower().endswith(".xlsx"):
+        return "", ""
+    if parts.is_part(data):
+        return "part", ""
+    if weekly.is_pack(data):
+        return "pack", ""
+    v = parts.view_only_kind(data)
+    return ("view", v) if v else ("", "")
+
+
+@st.cache_data(show_spinner="분석기용 파일 읽는 중…", ttl=3600, max_entries=16)
+def part_cached(name: str, data: bytes) -> parts.Bundle:
+    return parts.load_part(data, name)
+
+
+@st.cache_data(show_spinner=False, ttl=3600, max_entries=8)
+def pack_bundle_cached(name: str, data: bytes) -> parts.Bundle | None:
+    return parts.from_pack(weekly.load_pack(data), name)
+
+
+@st.cache_data(show_spinner="고정 질문 계산 중…", ttl=3600, max_entries=16)
+def questions_cached(sig: tuple, ch: str, _b, _p1):
+    res, p1 = parts.run_all(_b, ch, _p1)
+    bd, why = parts.board(_b, res, p1)
+    return res, bd, why
+
+
+@st.cache_data(show_spinner="엑셀 만드는 중…", ttl=3600, max_entries=8)
+def questions_excel(sig: tuple, ch: str, _results, _data, _interp, meta: dict) -> bytes:
+    return export_excel.build(_results, _data, _interp, meta)
+
+
+def _sig(b: parts.Bundle) -> tuple:
+    return (*b.key, tuple(sorted(b.made.items())), tuple(b.files))
+
+
+def render_board(bd: pd.DataFrame, why: str) -> None:
+    with st.container(border=True):
+        st.subheader("상품별 역할 · 막힌 단계 · 할 일 한 가지")
+        if bd.empty:
+            st.info(why)
+            return
+        st.markdown(f'<div class="pf-head">다음 주 할 일 {len(bd)}개 · 추정 효과 큰 순</div>', unsafe_allow_html=True)
+        kinds = ["전체", *[k for k in [*portfolio.ORDER, "판매 기록 없음"] if k in set(bd["역할"])]]
+        k = st.segmented_control("역할", kinds, default="전체", key="aa_q_role", label_visibility="collapsed")
+        v = bd if not k or k == "전체" else bd[bd["역할"] == k]
+        cards = v.head(6).rename(columns={"역할": "결정", "다음 주 할 일": "할일", "예상 효과/주": "효과", "확인 기준": "확인"})
+        cards["근거"] = "막힌 단계 " + cards["막힌 단계"] + " · 광고 " + cards["광고 판정"] + " · 4주 이익 " + cards["4주 광고 후 이익"].map(_man)
+        st.markdown(_action_cards(cards), unsafe_allow_html=True)
+        with st.expander(f"전체 표 ({len(v)}개)", expanded=False):
+            st.dataframe(_fmt_table(v), hide_index=True, use_container_width=True)
+        st.caption("상품마다 가장 먼저 할 일 하나만 골랐습니다. 효과는 추정치이고, 주 1,000원보다 작은 일은 뺐습니다.")
+
+
+def render_question(r, interp: dict) -> None:
+    with st.container(border=True):
+        st.subheader(f"{r.key} · {r.question}")
+        if not r.ok:
+            st.warning(r.summary[0])
+            return
+        x = interp.get(r.key + r.question, {})
+        lines = "".join(f"<div>· {y}</div>" for y in x.get("summary", r.summary) if y)
+        box = f'<div class="sum"><b>{"AI 설명" if x else "결론"}</b>{lines}</div>'
+        acts = x.get("actions", r.actions)
+        if acts:
+            box += '<div class="act"><b>다음 주 할 일</b>' + "".join(f"<div>· {y}</div>" for y in acts) + "</div>"
+        if r.caution:
+            box += f'<div class="cau">주의: {r.caution}</div>'
+        if r.fig is None:
+            st.markdown(box, unsafe_allow_html=True)
+        else:
+            left, right = st.columns([3, 2])
+            with left:
+                st.plotly_chart(r.fig, use_container_width=True, config={"displaylogo": False}, key=f"aa_q_fig_{r.key}")
+            with right:
+                st.markdown(box, unsafe_allow_html=True)
+        if len(r.table):
+            with st.expander(f"근거 표 ({len(r.table)}개)", expanded=False):
+                st.dataframe(_fmt_table(r.table), hide_index=True, use_container_width=True)
+        extra = getattr(r, "extra", None)
+        if extra:
+            with st.expander(f"{extra[0]} ({len(extra[1])}개)", expanded=False):
+                st.dataframe(_fmt_table(extra[1]), hide_index=True, use_container_width=True)
+
+
+def render_questions(bundles: list, use_ai: bool, p1_of: dict | None = None) -> None:
+    """bundles: 계정·기준 주·주수가 같은 것끼리 이미 합친 묶음. p1_of: 묶음 키 → 주간 화면의 역할 판정."""
+    if len(bundles) > 1:
+        st.info("계정·기준 주·주수가 다른 파일이 섞여 있어 합치지 않았습니다. 볼 묶음을 골라 주세요.")
+        i = st.radio("분석할 묶음", range(len(bundles)), horizontal=True, key="aa_q_bundle",
+                     format_func=lambda j: f"{bundles[j].account} · {bundles[j].base} · {bundles[j].n}주 ({', '.join(bundles[j].parts)})")
+    else:
+        i = 0
+    b = bundles[min(i, len(bundles) - 1)]
+    st.header(f"고정 질문 · {b.account} · {b.base}")
+    st.caption(f"파일: {', '.join(b.files)} · {b.n}주 자료 (비교: 최근 {b.n // 2}주와 그 전 {b.n // 2}주)")
+    for x in b.notes:
+        st.caption("ℹ️ " + x)
+    lack = [k for k in parts.KINDS if k not in b.parts]
+    st.markdown(" ".join(f"<span class='bdg' style='background:{'#E1F5EE' if k in b.parts else '#F1EFE8'};color:{'#0F6E56' if k in b.parts else '#6b6a64'}'>"
+                         f"{'✓' if k in b.parts else '○'} {k}</span>" for k in parts.KINDS), unsafe_allow_html=True)
+    if lack:
+        st.caption(f"운영 성과 관리의 {' · '.join(lack)} 탭에서도 '분석기용 받기'를 눌러 같이 올리면 상품별 할 일을 한 표로 합쳐 드립니다.")
+    chs = parts.channels(b)
+    ch = "전체"
+    if len(chs) > 2:
+        ch = st.segmented_control("채널", chs, default=b.channel if b.channel in chs else "전체", key=f"aa_q_ch_{b.account}_{b.start}_{b.n}") or "전체"
+    sig = _sig(b)
+    p1 = (p1_of or {}).get(b.key) if ch == "전체" else None
+    res, bd, why = questions_cached((*sig, p1 is not None), ch, b, p1)
+    render_board(bd, why)
+
+    interp: dict = {}
+    for tab, k in zip(st.tabs(b.parts), b.parts):
+        with tab:
+            rs = [r for key, r in res.items() if parts.PART_OF[key[0]] == k]
+            facts = parts.slim_facts({r.key: r for r in rs})
+            if use_ai and facts and st.toggle("AI 설명 보기", key=f"aa_q_ai_{k}", help="규칙으로 계산한 요약과 상위 4줄만 보냅니다. 숫자와 판정은 바뀌지 않습니다."):
+                meta = {"계정": b.account, "기준주": b.base, "비교주수": b.n, "채널": ch, "탭": k}
+                with st.spinner("AI가 설명을 쓰는 중…"):
+                    t = ai_weekly_cached(json.dumps(meta, ensure_ascii=False), json.dumps(facts, ensure_ascii=False, default=str))
+                if t is None:
+                    st.caption("AI 설명을 받지 못해 규칙 결론으로 보여 줍니다.")
+                else:
+                    st.markdown(f'<div class="head">{t["headline"]}</div>', unsafe_allow_html=True)
+                    interp.update({r.key + r.question: t["sections"][r.key] for r in rs if r.key in t["sections"]})
+            for r in rs:
+                render_question(r, interp)
+
+    st.header("내보내기")
+    out = list(res.values())
+    if len(bd):
+        out = [recipes.Result("B0", "상품별 역할 · 막힌 단계 · 할 일 한 가지", "세 파트를 합친 다음 주 할 일", None, bd.drop(columns="ID"), {},
+                              [f"{q['순위']}. {q['상품명'][:40]} [{q['역할']}] {q['다음 주 할 일']}" for _, q in bd.head(8).iterrows()], [], "", sheets={"다음주할일": bd})] + out
+    meta = dict(format=f"고정 질문 · {b.account} · {b.base} · {b.n}주 · 채널 {ch}", files=b.files, rows=sum(len(x) for x in b.sheets.values()), filter="")
+    name = f"고정질문_{b.account}_{b.start}_{b.n}주" + ("" if ch == "전체" else f"_{ch}")
+    d1, d2 = st.columns(2)
+    esig = (*sig, tuple(sorted(interp)))
+    with d1:
+        st.download_button("📗 엑셀 다운로드", questions_excel(esig, ch, out, b.sheets["자료상태"], interp, meta), file_name=name + ".xlsx", use_container_width=True,
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="aa_q_xl")
+    with d2:
+        have = st.session_state.get("aa_q_pdf_sig") == (esig, ch)
+        if not have and st.button("📄 PDF 보고서 만들기", use_container_width=True, key="aa_q_pdf_go"):
+            try:
+                with st.spinner("PDF 만드는 중…"):
+                    st.session_state.aa_q_pdf = export_pdf.build(out, interp, meta)
+                st.session_state.aa_q_pdf_sig = (esig, ch)
+                have = True
+            except Exception as e:
+                st.warning(f"PDF를 만들지 못했습니다: {e}")
+        if have:
+            st.download_button("📄 PDF 보고서 다운로드", st.session_state.aa_q_pdf, file_name=name + ".pdf", mime="application/pdf", use_container_width=True, key="aa_q_pdf_dl")
+
+
 # ---------- 사이드바 ----------
 with st.sidebar:
     st.subheader("📊 자동 데이터 분석기")
@@ -625,19 +779,66 @@ with st.sidebar:
 
 if not files:
     st.header("파일을 올려 주세요")
-    st.markdown("양식은 자유입니다. 같은 양식 파일 여러 개(예: 지난달·이번 달)는 자동으로 합치고 기간 비교도 합니다.")
+    st.markdown("**운영 성과 관리에서 왔다면** 상품 손익 · 트래픽 분석 · 광고 점검 탭의 **분석기용 받기** 파일 3개를 한꺼번에 올려 주세요. "
+                "고정 질문 15개와 상품별 할 일이 바로 나옵니다. 1개만 올려도 그 탭의 질문 5개를 봅니다.")
+    st.markdown("다른 파일은 양식이 자유입니다. 같은 양식 파일 여러 개(예: 지난달·이번 달)는 자동으로 합치고 기간 비교도 합니다.")
     st.stop()
 
 # 운영 성과 관리 '주간 분석 패키지'는 전용 화면으로
 hists = [f for f in files if f.name.lower().endswith(".duckdb")]
 files = [f for f in files if not f.name.lower().endswith(".duckdb")]
-packs = [f for f in files if f.name.lower().endswith(".xlsx") and is_pack_cached(f.name, f.getvalue())]
-if packs:
-    pi = len(packs) - 1 if len(packs) > 1 else 0
-    if len(packs) > 1:
-        st.caption("패키지 여러 개는 분석 마트에 모두 쌓이고, 고른 패키지의 기준 주로 분석합니다.")
-        pi = st.radio("기준 패키지", range(len(packs)), index=pi, format_func=lambda i: packs[i].name, horizontal=True, key="aa_pack")
-    render_weekly(packs[pi], use_ai, packs, hists)
+kind_of = [file_kind(f.name, f.getvalue()) for f in files]
+packs = [f for f, k in zip(files, kind_of) if k[0] == "pack"]
+part_files = [f for f, k in zip(files, kind_of) if k[0] == "part"]
+views = [(f, k[1]) for f, k in zip(files, kind_of) if k[0] == "view"]
+if views:
+    st.warning("보기용 엑셀이라 고정 질문에 쓸 수 없습니다: " + ", ".join(f"{f.name} ({k})" for f, k in views)
+               + ". 주별 자료가 들어 있는 **분석기용 받기** 파일을 올려 주세요. 같은 탭의 '엑셀' 버튼 옆에 있습니다.")
+    files = [f for f, k in zip(files, kind_of) if k[0] != "view"]
+    if not files:
+        st.stop()
+if packs or part_files:
+    rest = [f.name for f, k in zip(files, kind_of if not views else [k for k in kind_of if k[0] != "view"]) if not k[0]]
+    if rest:
+        st.caption(f"운영 성과 관리 파일이 아닌 {len(rest)}개는 이번 화면에서 쓰지 않았습니다: {', '.join(rest)}")
+    bundles = []
+    for f in part_files:
+        try:
+            bundles.append(part_cached(f.name, f.getvalue()))
+        except Exception as e:
+            st.error(f"{f.name}: 읽지 못했습니다 — {e}")
+    if packs:
+        pi = len(packs) - 1 if len(packs) > 1 else 0
+        if len(packs) > 1:
+            st.caption("패키지 여러 개는 분석 마트에 모두 쌓이고, 고른 패키지의 기준 주로 분석합니다.")
+            pi = st.radio("기준 패키지", range(len(packs)), index=pi, format_func=lambda i: packs[i].name, horizontal=True, key="aa_pack")
+        try:
+            pb = pack_bundle_cached(packs[pi].name, packs[pi].getvalue())
+        except Exception:
+            pb = None      # 패키지를 못 읽는 이유는 주간 화면이 알려 준다
+        if pb is not None:
+            same = [x for x in bundles if x.key == pb.key]
+            bundles = [x for x in bundles if x.key != pb.key] + [pb]
+            if same:
+                st.caption("같은 주의 주간 분석 패키지가 있어 분석기용 파일 대신 패키지 자료를 씁니다. 내용은 같습니다.")
+        mode = st.segmented_control("화면", ["고정 질문 15개", "주간 심층 분석"], default="고정 질문 15개" if bundles else "주간 심층 분석", key="aa_q_mode") or "주간 심층 분석"
+        if mode == "주간 심층 분석":
+            render_weekly(packs[pi], use_ai, packs, hists)
+            st.stop()
+        if not bundles:
+            st.info("이 패키지는 고정 질문이 생기기 전에 받은 파일입니다. 운영 성과 관리에서 주간 분석 패키지를 다시 받거나, 각 탭의 '분석기용 받기' 파일을 올려 주세요.")
+            st.stop()
+        p1_of = {}
+        if pb is not None:
+            try:
+                p1_of[pb.key] = mart_cached(tuple((x.name, x.getvalue()) for x in packs), tuple(h.getvalue() for h in hists), packs[pi].name)[0]
+            except Exception:
+                pass       # 이력을 못 읽으면 이 파일만으로 역할을 판정
+        merged = parts.merge(bundles)
+        render_questions(sorted(merged, key=lambda x: pb is not None and x.key == pb.key, reverse=True), use_ai, p1_of)
+        st.stop()
+    if bundles:
+        render_questions(parts.merge(bundles), use_ai)
     st.stop()
 if hists and not files:
     st.header("분석 이력만 올라왔습니다")
