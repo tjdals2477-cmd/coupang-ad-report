@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 
 from . import mart, portfolio
 from .recipes import C_BAD, C_GOOD, C_LIGHT, C_MAIN, C_MID, C_WARN, Result, _fail, _layout, _man
@@ -55,6 +56,9 @@ AD_MOVE = 10000          # 광고비 변화로 볼 최소 금액
 STEP = 0.8               # 기준의 80% 아래 = 막힘
 SHIFT = 0.3              # 예산 이동·감액 테스트 비율
 MAX_UP = 0.2             # 받는 상품 증액 상한
+PEER_LO, PEER_HI = 0.5, 2.0   # 비슷한 가격대 = 주문당 결제액이 절반~2배
+PEER_MIN = 5             # 비교할 상품이 이보다 적으면 계정 전체 중앙값
+WIN_OK = 0.8             # 아이템위너 비율이 이보다 낮으면 위너부터
 MIN_LOSS = 5000          # 이보다 작은 광고 손실은 조정 대상으로 보지 않음 (4주 합)
 
 
@@ -328,39 +332,138 @@ def _cau(bad: list[str], *more: str) -> str:
     return " ".join(out)
 
 
-def _hbar(names, values, colors, texts, hovers, xtitle: str = "", vline: float | None = 0) -> go.Figure:
+def _none(key: str, line: str, cau: str = "", table: pd.DataFrame | None = None, facts: dict | None = None, fmt: dict | None = None) -> Result:
+    """계산은 됐는데 해당하는 상품이 없는 경우 (자료 부족과 구분)."""
+    r = Result(key, QUESTIONS[key], QUESTIONS[key], None, table if table is not None else pd.DataFrame(), facts or {"결과": line}, [line], [], cau)
+    r.fmt = fmt or {}
+    if len(r.table):
+        r.sheets = {f"{key}_{PART_OF[key[0]].replace(' ', '')}": r.table}
+    return r
+
+
+def _err(key: str, e: Exception) -> Result:
+    """자료 문제가 아니라 프로그램 오류. 화면에서 '자료 부족'과 헷갈리지 않게 따로 표시한다."""
+    r = _fail(key, QUESTIONS.get(key, key), f"계산 중 오류: {type(e).__name__}: {e} — 자료 문제가 아닙니다. 이 문구를 캡처해 알려 주세요.")
+    r.error = True
+    return r
+
+
+# ---------- 숫자 서식 (표는 숫자로 두고 보여 줄 때만 꾸민다 → 열 정렬이 제대로 된다) ----------
+def fmt_value(v, kind: str = "") -> str:
+    """kind: p0·p1·p2 = 비율(0.05 → 5%), r0·r1·r2 = 퍼센트 숫자(480 → 480%), s0 = 부호 있는 비율, pp = %p, x1 = 배, 빈칸 = 천 단위"""
+    if v is None or (isinstance(v, (float, np.floating)) and (np.isnan(v) or np.isinf(v))):
+        return "-"
+    if isinstance(v, str) or not isinstance(v, (int, float, np.integer, np.floating)):
+        return str(v)
+    if kind in ("p0", "p1", "p2"):
+        return f"{v:,.{kind[1]}%}"
+    if kind in ("r0", "r1", "r2"):      # 이미 퍼센트 숫자 (480 → 480%)
+        return f"{v:,.{kind[1]}f}%"
+    if kind == "s0":
+        return f"{v:+,.0%}"
+    if kind == "pp":
+        return f"{v:+,.1f}%p"
+    if kind == "d2":
+        return f"{v:,.2f}"
+    if kind == "x1":
+        return f"{v:,.1f}배"
+    return f"{0 if abs(v) < 0.5 else v:,.0f}"
+
+
+def _vs(v, ref, kind: str = "", unit: str = "") -> str:
+    """값 → 기준값 (기준이 없으면 '기준 모름')"""
+    return f"{fmt_value(v, kind)}{unit} → " + (f"{fmt_value(ref, kind)}{unit}" if pd.notna(ref) else "모름")
+
+
+def shown(t: pd.DataFrame, fmt: dict | None = None) -> pd.DataFrame:
+    """화면 글자로 바꾼 표 (PDF·AI용)."""
+    fmt, t = fmt or {}, t.copy()
+    for c in t.columns:
+        if c in fmt or pd.api.types.is_numeric_dtype(t[c]):
+            t[c] = [fmt_value(v, fmt.get(c, "")) for v in t[c]]
+    return t
+
+
+# ---------- 여러 지표를 상품별로 나란히 ----------
+@dataclass
+class Panels:
+    """상품 × 지표 막대. cols = [{t: 제목, v: 값, x: 글씨, c: 색, r: 기준값(없으면 None)}]. 화면(plotly)과 PDF(matplotlib)가 같이 쓴다."""
+    labels: list
+    cols: list
+    hover: list = field(default_factory=list)
+    legend: str = ""
+
+
+def _uniq(names) -> list[str]:
     seen: dict[str, int] = {}
-    lab = []
+    out = []
     for n in names:   # 짧은 이름이 같아도 막대가 합쳐지지 않게
         k = seen.get(n, 0)
         seen[n] = k + 1
-        lab.append(n + "\u200b" * k)
-    v = [0.0 if pd.isna(x) else float(x) for x in values]
-    fig = go.Figure(go.Bar(y=lab[::-1], x=v[::-1], orientation="h", marker=dict(color=list(colors)[::-1]), hovertext=list(hovers)[::-1], hovertemplate="%{hovertext}<extra></extra>"))
-    # 글씨는 늘 0의 오른쪽에: 마이너스 막대의 글씨가 상품명과 겹치지 않게
-    fig.add_scatter(y=lab[::-1], x=[max(x, 0) for x in v][::-1], mode="text", text=[" " + t for t in texts][::-1], textposition="middle right", hoverinfo="skip", cliponaxis=False)
-    if vline is not None:
-        fig.add_vline(x=vline, line=dict(color=C_MID, width=1))
-    _layout(fig, max(280, 34 * len(lab) + 80), xaxis=dict(title=xtitle, tickformat=",.0f", nticks=6), yaxis=dict(automargin=True))
-    lo, hi = min(v + [0]), max(v + [0])
-    span = hi - lo or 1
-    fig.update_xaxes(range=[lo - span * 0.03, hi + span * (0.95 if hi > span * 0.3 else 0.6)])
+        out.append(n + "\u200b" * k)
+    return out
+
+
+def _nums(x) -> list[float]:
+    return [float(v) if v is not None and pd.notna(v) and not np.isinf(v) else np.nan for v in x]
+
+
+def panel_col(title: str, values, texts, colors, ref=None) -> dict:
+    v = _nums(values)
+    c = [colors] * len(v) if isinstance(colors, str) else list(colors)
+    return dict(t=title, v=v, x=[t if not np.isnan(a) else "자료 없음" for t, a in zip(texts, v)], c=c, r=_nums(ref) if ref is not None else None)
+
+
+def panel_range(c: dict) -> tuple[float, float]:
+    z = [a for a in c["v"] if not np.isnan(a)] + [0.0]
+    lo, hi = min(z), max(z)
+    ref = [a for a in c["r"] or [] if not np.isnan(a)]
+    if ref:      # 기준값 하나가 유난히 크면 막대가 다 납작해진다 → 막대 최댓값의 1.6배까지만
+        hi = max(hi, min(max(ref), hi * 1.6)) if hi > 0 else max(ref)
+        c["r"] = [min(a, hi) if not np.isnan(a) else a for a in c["r"]]
+    span = (hi - lo) or 1.0
+    return lo - span * (0.04 if lo < 0 else 0), max(hi, 0) + span * 0.95
+
+
+def panels_fig(p: Panels) -> go.Figure:
+    n, m = len(p.labels), len(p.cols)
+    lab = _uniq(p.labels)[::-1]
+    fig = make_subplots(rows=1, cols=m, shared_yaxes=True, horizontal_spacing=0.012, subplot_titles=[c["t"] for c in p.cols])
+    hov = (p.hover or p.labels)[::-1]
+    for i, c in enumerate(p.cols, 1):
+        lo, hi = panel_range(c)
+        fig.add_bar(y=lab, x=c["v"][::-1], orientation="h", marker=dict(color=c["c"][::-1]), width=0.62, customdata=hov, hovertemplate="%{customdata}<extra></extra>", row=1, col=i)
+        top = [max([0.0] + [a for a in (v, r) if not np.isnan(a)]) for v, r in zip(c["v"], c["r"] or c["v"])]
+        fig.add_scatter(y=lab, x=top[::-1], mode="text", text=["  " + t for t in c["x"]][::-1], textposition="middle right", textfont=dict(size=12), hoverinfo="skip", cliponaxis=False, row=1, col=i)
+        if c["r"]:
+            fig.add_scatter(y=lab, x=c["r"][::-1], mode="markers", marker=dict(symbol="line-ns", size=20, line=dict(width=2.5, color="#1E3A52")), hoverinfo="skip", row=1, col=i)
+        fig.update_xaxes(range=[lo, hi], showticklabels=False, showgrid=False, row=1, col=i)
+        if lo < 0:
+            fig.add_vline(x=0, line=dict(color=C_MID, width=1), row=1, col=i)
+    _layout(fig, max(230, 36 * n + 70))
+    fig.update_layout(margin=dict(l=10, r=10, t=44, b=10), bargap=0.3)
+    fig.update_yaxes(showgrid=True, automargin=True, ticks="")
+    fig.update_xaxes(zeroline=False)
+    for a in fig.layout.annotations:      # 제목을 칸 왼쪽에 맞춘다
+        a.update(font=dict(size=13, color="#1E3A52"))
     return fig
 
 
-def _none(key: str, line: str, cau: str = "", table: pd.DataFrame | None = None, facts: dict | None = None) -> Result:
-    """계산은 됐는데 해당하는 상품이 없는 경우 (자료 부족과 구분)."""
-    return Result(key, QUESTIONS[key], QUESTIONS[key], None, table if table is not None else pd.DataFrame(), facts or {"결과": line}, [line], [], cau)
-
-
-def _res(key, title, fig, table, summary, actions, cau="", facts=None, bars=None, marks=None) -> Result:
-    """bars = PDF 막대 (이름, 값, 색). marks = 통합 표에서 쓸 상품별 결과 {key: dict}"""
-    f = {"요약": summary, "상위": table.drop(columns=[c for c in ("ID",) if c in table]).head(8).to_dict("records")}
+def _res(key, title, fig, table, summary, actions, cau="", facts=None, bars=None, marks=None, fmt=None, panels: Panels | None = None, hl=None, pdf=None) -> Result:
+    """bars = PDF 막대 (이름, 값, 색). marks = 통합 표에서 쓸 상품별 결과 {key: dict}
+    fmt = {열: 서식}, panels = 상품 × 지표 차트, hl = {열: 강조할 행 번호}, pdf = PDF 표에 넣을 열"""
+    fmt = fmt or {}
+    f = {"요약": summary, "상위": shown(table.drop(columns=[c for c in ("ID",) if c in table]).head(8), fmt).to_dict("records")}
     f.update(facts or {})
+    if fig is None and panels is not None:
+        fig = panels_fig(panels)
     r = Result(key, QUESTIONS[key], title, fig, table, f, summary, actions, cau, sheets={f"{key}_{PART_OF[key[0]].replace(' ', '')}": table})
-    r.bars = bars
-    r.marks = marks or {}
+    r.bars, r.marks, r.fmt, r.panels, r.hl, r.pdf = bars, marks or {}, fmt, panels, hl or {}, pdf
     return r
+
+
+def _idcol(m: pd.DataFrame, ix) -> list[str]:
+    return [_ids(m.loc[k]) for k in ix]
 
 
 # ---------- 상품 손익 ----------
@@ -447,14 +550,23 @@ def s1_roles(b: Bundle, ch: str, p1: Result | None = None) -> Result:
     tot = d["s4"].clip(lower=0).sum() or 1
     g = [(k, d[d["decision"] == k]) for k in portfolio.ORDER]
     g = [(k, x) for k, x in g if len(x)]
-    fig = _hbar([f"{k} ({len(x)}개)" for k, x in g], [x["p4"].sum() for _, x in g], [portfolio.COLOR[k] for k, _ in g],
-                [f"이익 {_man(x['p4'].sum())} · 매출 {x['s4'].sum() / tot * 100:.0f}%" for _, x in g],
-                [f"{k}<br>" + "<br>".join(f"{n} {_man(s)}" for n, s in zip(x['item_name'].head(6), x['s4'].head(6))) for k, x in g], "최근 4주 광고 후 이익(원)")
     todo = {k: q["할일"] for k, q in drop_traffic_todo(p1, shaky_traffic(b, ch)).items()}
     d["_o"] = d["decision"].map({k: i for i, k in enumerate(portfolio.ORDER)})
     v = d.sort_values(["_o", "s4"], ascending=[True, False])
-    tbl = pd.DataFrame({"역할": v["decision"], "상품명": v["item_name"], "근거": v["why"], "할 일": v["item_key"].map(todo).fillna(""), "4주 매출": v["s4"],
-                        "광고 후 이익": v["p4"], "이익률": v["margin4"].map(_pct), "계정": v["account"]}).reset_index(drop=True)
+    tbl = pd.DataFrame({"역할": v["decision"], "상품명": v["item_name"], "할 일": v["item_key"].map(todo).fillna(""), "근거": v["why"], "4주 매출": v["s4"], "매출 비중": v["s4"].clip(lower=0) / tot,
+                        "기준 주 매출 변화": v["growth"], "4주 판매량": v["u4"], "공헌이익": v["c4"].where(v["cost_known"]), "광고비": v["ad4"], "광고비율": v["adr4"], "광고 후 이익": v["p4"].where(v["cost_known"]),
+                        "이익률": v["margin4"], "계정": v["account"],
+                        "ID": [" · ".join(f"{a} {z}" for a, z in (("등록상품ID", p), ("SKU ID", q), ("이카운트 코드", e)) if z) for p, q, e in zip(v["product_id"], v["sku_id"], v["ecount_code"])]}).reset_index(drop=True)
+    w = v[v["decision"] != "유지"]
+    w = (w if len(w) >= 6 else v).head(16)
+    known = w["cost_known"].astype(bool)
+    pan = Panels([f"{_short(n, 20)} · {k}" for n, k in zip(w["item_name"], w["decision"])],
+                 [panel_col("4주 매출", w["s4"], [f"{_man(x)} ({x / tot:.0%})" for x in w["s4"]], [portfolio.COLOR[k] for k in w["decision"]]),
+                  panel_col("기준 주 매출 변화", w["growth"], [fmt_value(x, "s0") for x in w["growth"]], [C_GOOD if x >= 0 else C_BAD for x in w["growth"].fillna(0)]),
+                  panel_col("광고비율", w["adr4"], [_pct(x, 0) for x in w["adr4"]], C_LIGHT),
+                  panel_col("광고 후 이익", w["p4"].where(known), [f"{_man(x)} ({_pct(m, 0)})" for x, m in zip(w["p4"], w["margin4"])], [C_GOOD if x >= 0 else C_BAD for x in w["p4"]])],
+                 [f"<b>{n}</b><br>{k}<br>{y}" for n, k, y in zip(w["item_name"], w["decision"], w["why"])],
+                 "매출 막대 색 = 역할. 기준 주 매출 변화 = 그 전 주 평균과 비교. 광고 후 이익 괄호 = 이익률.")
     hero = d[d["decision"].str.startswith("히어로")]
     sm = [" · ".join(f"{k} {len(x)}" for k, x in g)]
     if len(hero):
@@ -464,11 +576,12 @@ def s1_roles(b: Bundle, ch: str, p1: Result | None = None) -> Result:
         sm.append(f"정리 대상 {len(cut)}개가 4주 동안 {_man(-cut['p4'].sum())} 손실")
     unk = d[~d["cost_known"]]
     act = [f"{r['역할']} · {_n(r['상품명'])}: {r['할 일']}" for _, r in tbl[tbl["할 일"] != ""].head(3).iterrows()]
-    return _res("S1", "상품 역할과 광고 후 이익", fig, tbl, sm, act,
+    return _res("S1", "상품 역할과 광고 후 이익 (최근 4주)", None, tbl, sm, act,
                 _cau(bad, f"원가가 없는 상품 {len(unk)}개는 이익 판정을 하지 않았습니다." if len(unk) else "",
                      "" if b.n >= 4 else f"{b.n}주 자료라 판정이 흔들릴 수 있습니다."),
                 bars=([k for k, _ in g], [x["p4"].sum() for _, x in g], C_MAIN),
-                marks={k: {"역할": r} for k, r in zip(d["item_key"], d["decision"])})
+                marks={k: {"역할": r} for k, r in zip(d["item_key"], d["decision"])}, panels=pan,
+                fmt={"매출 비중": "p1", "기준 주 매출 변화": "s0", "광고비율": "p0", "이익률": "p1"}, pdf=["역할", "상품명", "할 일", "4주 매출", "광고비", "광고 후 이익", "이익률"])
 
 
 def _two(b: Bundle, ch: str, sheet: str, cols, ok: set[str]) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
@@ -493,7 +606,8 @@ def s2_adprofit(b: Bundle, ch: str) -> Result:
     r0, p0 = r[P_NUM].fillna(0), p[P_NUM].fillna(0)
     known = r["ok"].fillna(1).ge(COST_OK) & p["ok"].fillna(1).ge(COST_OK)
     da, dp, ds = r0["광고비"] - p0["광고비"], r0["광고후이익"] - p0["광고후이익"], r0["판매가매출"] - p0["판매가매출"]
-    x = pd.DataFrame({"m": m["상품명"], "acct": m["계정"], "a0": p0["광고비"], "a1": r0["광고비"], "da": da, "dp": dp, "ds": ds})
+    x = pd.DataFrame({"m": m["상품명"], "acct": m["계정"], "a0": p0["광고비"], "a1": r0["광고비"], "da": da, "dp": dp, "ds": ds, "s0": p0["판매가매출"], "s1": r0["판매가매출"],
+                      "p0": p0["광고후이익"], "p1": r0["광고후이익"], "id": _idcol(m, m.index)})
     x = x[known & (da.abs() >= AD_MOVE) & (da.abs() >= 0.1 * p0["광고비"].clip(lower=1))]
     now, was = _span(b)
     if x.empty:
@@ -509,14 +623,18 @@ def s2_adprofit(b: Bundle, ch: str) -> Result:
     col = {"증액 유지": C_GOOD, "증액 되돌리기": C_BAD, "감액 유지": C_MAIN, "감액 다시 보기": C_WARN}
     x = x.sort_values("dp")
     v = x if len(x) <= 14 else pd.concat([x.head(8), x.tail(6)])
-    fig = _hbar([_short(n, 18) for n in v["m"]], v["dp"], [col[k] for k in v["v"]],
-                [f"이익 {_w(a)} · 광고비 {_w(c)}" for a, c in zip(v["dp"], v["da"])],
-                [f"{n}<br>{k}<br>광고비 {_man(a0)} → {_man(a1)}<br>매출 {_w(s)}" for n, k, a0, a1, s in zip(v["m"], v["v"], v["a0"], v["a1"], v["ds"])],
-                f"광고 후 이익 변화 ({now} − {was}, 원)")
+    pan = Panels([f"{_short(n, 20)} · {k}" for n, k in zip(v["m"], v["v"])],
+                 [panel_col("광고비 변화", v["da"], [f"{_w(z)} ({_man(a0)}→{_man(a1)})" for z, a0, a1 in zip(v["da"], v["a0"], v["a1"])], C_LIGHT),
+                  panel_col("매출 변화", v["ds"], [_w(z) for z in v["ds"]], C_LIGHT),
+                  panel_col("광고 후 이익 변화", v["dp"], [f"{_w(z)} ({_man(a0)}→{_man(a1)})" for z, a0, a1 in zip(v["dp"], v["p0"], v["p1"])], [col[k] for k in v["v"]])],
+                 [f"<b>{n}</b><br>{k}<br>광고비 {_man(a0)} → {_man(a1)}<br>매출 {_man(s0)} → {_man(s1)}<br>광고 후 이익 {_man(q0)} → {_man(q1)}" for n, k, a0, a1, s0, s1, q0, q1 in
+                  zip(v["m"], v["v"], v["a0"], v["a1"], v["s0"], v["s1"], v["p0"], v["p1"])], f"{now} − {was}. 광고비가 늘었는데 이익 막대가 왼쪽이면 되돌릴 상품입니다.")
     order = {"증액 되돌리기": 0, "감액 다시 보기": 1, "증액 유지": 2, "감액 유지": 3}
     y = x.assign(o=x["v"].map(order)).sort_values(["o", "dp"])
-    tbl = pd.DataFrame({"판정": y["v"], "상품명": y["m"], f"광고비({was})": y["a0"], f"광고비({now})": y["a1"], "광고비 증감": y["da"], "매출 변화": y["ds"],
-                        "이익 변화": y["dp"], "할 일": y["v"].map(todo), "계정": y["acct"]}).reset_index(drop=True)
+    tbl = pd.DataFrame({"판정": y["v"], "상품명": y["m"], "할 일": y["v"].map(todo), "광고비 증감": y["da"], "이익 변화": y["dp"], "매출 변화": y["ds"],
+                        "늘린 광고비 1원당 이익": _safe(y["dp"], y["da"]).where(y["da"] > 0).round(2),
+                        f"광고비({was})": y["a0"], f"광고비({now})": y["a1"], f"매출({was})": y["s0"], f"매출({now})": y["s1"], f"광고비율({was})": _safe(y["a0"], y["s0"].clip(lower=0)), f"광고비율({now})": _safe(y["a1"], y["s1"].clip(lower=0)),
+                        f"광고 후 이익({was})": y["p0"], f"광고 후 이익({now})": y["p1"], "계정": y["acct"], "ID": y["id"]}).reset_index(drop=True)
     back = x[x["v"] == "증액 되돌리기"]
     up = x[x["da"] > 0]
     sm = [f"광고비를 늘린 {len(up)}개 중 {int((up['dp'] > 0).sum())}개만 이익이 늘었습니다" if len(up) else "광고비를 늘린 상품은 없습니다"]
@@ -526,9 +644,10 @@ def s2_adprofit(b: Bundle, ch: str) -> Result:
     if len(sv):
         sm.append(f"광고비를 줄이고도 이익이 유지·증가한 상품 {len(sv)}개 (이익 {_w(sv['dp'].sum())})")
     act = [f"{_n(n)}: 광고비 {_man(a1)} → {_man(a0)} 수준으로 되돌리기" for n, a0, a1 in zip(back["m"].head(3), back["a0"], back["a1"])]
-    return _res("S2", f"광고비 증감과 이익 증감 ({now} vs {was})", fig, tbl, sm, act,
+    return _res("S2", f"광고비 증감과 이익 증감 ({now} vs {was})", None, tbl, sm, act,
                 _cau(bad, "이익은 실제 판매 기준이라 광고 외 요인(시즌·가격·재고)도 섞여 있습니다. 광고만의 효과로 단정하지 마세요."),
-                bars=([_short(n, 18) for n in v["m"]], list(v["dp"]), C_MAIN), marks={k: {"광고비판정": z} for k, z in zip(x.index, x["v"])})
+                bars=([_short(n, 18) for n in v["m"]], list(v["dp"]), C_MAIN), marks={k: {"광고비판정": z} for k, z in zip(x.index, x["v"])}, panels=pan,
+                fmt={"늘린 광고비 1원당 이익": "d2", f"광고비율({was})": "p0", f"광고비율({now})": "p0"}, pdf=["판정", "상품명", "할 일", "광고비 증감", "매출 변화", "이익 변화"])
 
 
 def s3_depend(b: Bundle, ch: str) -> Result:
@@ -544,7 +663,7 @@ def s3_depend(b: Bundle, ch: str) -> Result:
     def dep(z):
         nb = z["판매가매출"].fillna(0)
         return (z["광고직접전환"].fillna(0).clip(lower=0) / nb.where(nb > 0)).clip(upper=1)
-    x = pd.DataFrame({"m": m["상품명"], "acct": m["계정"], "d1": dep(r), "d0": dep(p), "ad": r["광고비"], "s1": r["판매가매출"], "s0": p["판매가매출"]})
+    x = pd.DataFrame({"m": m["상품명"], "acct": m["계정"], "d1": dep(r), "d0": dep(p), "ad": r["광고비"], "s1": r["판매가매출"], "s0": p["판매가매출"], "ad0": p["광고비"], "id": _idcol(m, m.index)})
     x = x[(x["ad"] >= AD_MOVE) & (x["s1"] >= 30000) & (x["s0"] >= 30000) & x["d1"].notna() & x["d0"].notna()]
     if x.empty:
         return _none("S3", "두 기간 모두 매출이 있고 광고비가 1만원 이상인 상품이 없습니다.", _cau(bad))
@@ -555,27 +674,28 @@ def s3_depend(b: Bundle, ch: str) -> Result:
     todo = {"의존 커짐·자연 매출 감소": "검색 순위·리뷰·상품명 점검이 먼저, 광고 증액은 멈춤", "의존 커짐": "자연 매출이 유지되는지 2주 더 확인, 리뷰 확보",
             "이미 광고 의존": "광고를 갑자기 끄지 말고 자연 유입(상품명·리뷰)부터 키우기", "의존 줄어듦": "광고비 소폭 감액 테스트 가능", "비슷": ""}
     y = x[x["v"] != "비슷"].assign(o=lambda z: z["v"].map({k: i for i, k in enumerate(todo)})).sort_values(["o", "s1"], ascending=[True, False])
-    tbl = pd.DataFrame({"판정": y["v"], "상품명": y["m"], f"광고 의존({was})": y["d0"].map(_pct), f"광고 의존({now})": y["d1"].map(_pct),
-                        "변화(%p)": (y["dd"] * 100).round(1), "자연 매출 변화": y["n1"] - y["n0"], "광고비": y["ad"], "할 일": y["v"].map(todo), "계정": y["acct"]}).reset_index(drop=True)
+    tbl = pd.DataFrame({"판정": y["v"], "상품명": y["m"], "할 일": y["v"].map(todo), f"광고 의존({was})": y["d0"], f"광고 의존({now})": y["d1"], "변화(%p)": (y["dd"] * 100).round(1),
+                        f"자연 매출({was})": y["n0"], f"자연 매출({now})": y["n1"], "자연 매출 변화": y["n1"] - y["n0"], f"전체 매출({was})": y["s0"], f"전체 매출({now})": y["s1"],
+                        f"광고비({was})": y["ad0"], f"광고비({now})": y["ad"], "계정": y["acct"], "ID": y["id"]}).reset_index(drop=True)
+    fmt = {f"광고 의존({was})": "p1", f"광고 의존({now})": "p1", "변화(%p)": "pp"}
     up = x[x["v"].str.startswith("의존 커짐")].sort_values("dd", ascending=False)
     if up.empty:
-        return _none("S3", f"광고 의존이 5%p 이상 커진 상품이 없습니다 (비교한 상품 {len(x)}개).", _cau(bad), tbl)
+        return _none("S3", f"광고 의존이 5%p 이상 커진 상품이 없습니다 (비교한 상품 {len(x)}개).", _cau(bad), tbl, fmt=fmt)
     v = up.head(12)
-    fig = go.Figure()
-    lab = [_short(n, 18) for n in v["m"]]
-    lab = [n + "\u200b" * lab[:i].count(n) for i, n in enumerate(lab)]
-    fig.add_bar(y=lab[::-1], x=(v["d0"] * 100)[::-1], orientation="h", name=was, marker_color=C_LIGHT, text=[_pct(z, 0) for z in v["d0"]][::-1], textposition="auto")
-    fig.add_bar(y=lab[::-1], x=(v["d1"] * 100)[::-1], orientation="h", name=now, marker_color=C_BAD, text=[_pct(z, 0) for z in v["d1"]][::-1], textposition="auto")
-    _layout(fig, max(300, 46 * len(v) + 90), showlegend=True, barmode="group", xaxis=dict(title="매출 중 광고 직접 전환 비중", ticksuffix="%", range=[0, 105]),
-            yaxis=dict(automargin=True), legend=dict(orientation="h", y=1.02, yanchor="bottom", x=0, traceorder="reversed"))
+    lab = [_short(n, 20) for n in v["m"]]
+    pan = Panels(lab, [panel_col("광고 의존", v["d1"], [f"{_pct(a, 0)} → {_pct(c, 0)}" for a, c in zip(v["d0"], v["d1"])], C_BAD, v["d0"]),
+                       panel_col("자연 매출", v["n1"], [f"{_man(a)} → {_man(c)}" for a, c in zip(v["n0"], v["n1"])], [C_BAD if c < a else C_GOOD for a, c in zip(v["n0"], v["n1"])], v["n0"]),
+                       panel_col("광고비", v["ad"], [f"{_man(a)} → {_man(c)}" for a, c in zip(v["ad0"].fillna(0), v["ad"])], C_LIGHT, v["ad0"])],
+                 [f"<b>{n}</b><br>전체 매출 {_man(a)} → {_man(c)}" for n, a, c in zip(v["m"], v["s0"], v["s1"])], f"막대 = {now}, 세로선 = {was}. 자연 매출 막대가 세로선보다 짧으면 광고가 자연 판매를 대신하고 있다는 뜻입니다.")
     hard = up[up["v"].str.contains("감소")]
     sm = [f"광고 의존이 5%p 이상 커진 상품 {len(up)}개, 그중 자연 매출까지 줄어든 상품 {len(hard)}개"]
     t = up.iloc[0]
     sm.append(f"가장 큰 변화: {_n(t['m'])} {_pct(t['d0'], 0)} → {_pct(t['d1'], 0)} (자연 매출 {_w(t['n1'] - t['n0'])})")
     act = [f"{_n(n)}: {todo[k]}" for n, k in zip(up["m"].head(3), up["v"])]
-    return _res("S3", f"광고 직접 전환 비중 ({was} → {now})", fig, tbl, sm, act,
+    return _res("S3", f"광고 직접 전환 비중 ({was} → {now})", None, tbl, sm, act,
                 _cau(bad, "광고 의존 = 광고 직접 전환매출 ÷ 판매가 매출. 최근 14일 전환은 아직 집계 중이라 실제 의존은 더 높을 수 있습니다."),
-                bars=(lab, list(v["dd"] * 100), C_BAD))
+                bars=(lab, list(v["dd"] * 100), C_BAD), panels=pan, fmt=fmt,
+                pdf=["판정", "상품명", "할 일", f"광고 의존({was})", f"광고 의존({now})", "자연 매출 변화", f"광고비({now})"])
 
 
 def s4_why(b: Bundle, ch: str) -> Result:
@@ -613,19 +733,23 @@ def s4_why(b: Bundle, ch: str) -> Result:
     chg = float(dt.sum())
     rest = float((r0["광고후이익"] - p0["광고후이익"])[~can].sum())
     names = list(e.columns)
-    fig = go.Figure(go.Waterfall(x=[was, *names, now], measure=["absolute", *["relative"] * len(names), "total"],
-                                 y=[float(p1["광고후이익"].sum()), *[float(tot[n]) for n in names], 0],
-                                 text=[_man(p1["광고후이익"].sum()), *[_w(tot[n]) for n in names], _man(r1["광고후이익"].sum())], textposition="outside",
-                                 cliponaxis=False, increasing=dict(marker_color=C_GOOD), decreasing=dict(marker_color=C_BAD), totals=dict(marker_color=C_MAIN),
-                                 connector=dict(line=dict(color=C_LIGHT)), hovertemplate="%{x}<br>%{y:,.0f}원<extra></extra>"))
-    _layout(fig, 400, yaxis=dict(title="광고 후 이익(원)", tickformat=",.0f"))
+    fig = waterfall(was, now, float(p1["광고후이익"].sum()), {n: float(tot[n]) for n in names}, float(r1["광고후이익"].sum()))
     cause = e.apply(lambda q: q.idxmin() if q.min() < 0 else "", axis=1)
     fix = {"판매량": "유입·전환 확인 (트래픽 분석 T1·T4)", "개당 판매가": "할인·쿠폰·묶음 비중 확인", "원가": "매입 단가 변동 확인", "수수료·물류비": "묶음 구성·판매가 구간 확인",
            "쿠폰·반품 등": "쿠폰 판촉비·반품 내역 확인", "광고비": "늘린 캠페인·키워드 확인 (광고 점검 D1)"}
     t = pd.DataFrame({"상품명": m["상품명"].reindex(e.index), "이익 변화": dt, "가장 큰 원인": cause, **{c: e[c].where(e[c].abs() >= 0.5, 0.0) for c in names}, "계정": m["계정"].reindex(e.index)})
+    t.insert(2, f"광고 후 이익({was})", p1["광고후이익"])
+    t.insert(3, f"광고 후 이익({now})", r1["광고후이익"])
+    pr0, pr1 = _safe(p1["순매출"], u0), _safe(r1["순매출"], u1)
+    for c, z in ((f"판매수량({was})", u0), (f"판매수량({now})", u1), (f"개당 순매출({was})", pr0), (f"개당 순매출({now})", pr1), (f"광고비({was})", p1["광고비"]), (f"광고비({now})", r1["광고비"])):
+        t[c] = z
+    t["계정"] = t.pop("계정")
+    t["ID"] = _idcol(m, t.index)
     dn = t[t["이익 변화"] < 0].sort_values("이익 변화")
     t = t.sort_values("이익 변화")
-    t.insert(3, "확인할 것", t["가장 큰 원인"].map(fix).where(t["이익 변화"] < 0, ""))
+    t.insert(t.columns.get_loc("가장 큰 원인") + 1, "확인할 것", t["가장 큰 원인"].map(fix).where(t["이익 변화"] < 0, ""))
+    t["이익 변화"] = t.pop("이익 변화")
+    t = t[["상품명", "이익 변화", "가장 큰 원인", "확인할 것", *[c for c in t.columns if c not in ("상품명", "이익 변화", "가장 큰 원인", "확인할 것")]]]
     worst = tot.sort_values()
     sm = [f"비교한 {len(e)}개 상품의 광고 후 이익 {_w(chg)} ({was} {_man(p1['광고후이익'].sum())} → {now} {_man(r1['광고후이익'].sum())})"]
     neg = worst[worst <= -1000]
@@ -634,10 +758,23 @@ def s4_why(b: Bundle, ch: str) -> Result:
     if len(dn):
         sm.append(f"가장 많이 준 상품: {_n(dn.iloc[0]['상품명'])} {_w(dn.iloc[0]['이익 변화'])} ({dn.iloc[0]['가장 큰 원인']})")
     act = [f"{_n(q['상품명'])}: {fix.get(q['가장 큰 원인'], '')}" for _, q in dn.head(3).iterrows()]
-    return _res("S4", f"광고 후 이익 변화 원인 ({was} → {now})", fig, t.reset_index(drop=True), sm, act,
+    out = _res("S4", f"광고 후 이익 변화 원인 ({was} → {now})", fig, t.reset_index(drop=True), sm, act,
                 _cau(bad, f"신규·판매 중단·원가 미연결 상품은 원인을 나눌 수 없어 뺐습니다 (이익 변화 {_w(rest)})." if abs(rest) >= 1000 else "",
                      "한 상품에 묶음 옵션이 여러 개면 '개당 판매가'에 묶음 비중 변화가 함께 들어갑니다."),
-                bars=(names, [float(tot[n]) for n in names], C_MAIN), marks={k: {"이익원인": c} for k, c in cause.items() if dt[k] < 0})
+                bars=(names, [float(tot[n]) for n in names], C_MAIN), marks={k: {"이익원인": c} for k, c in cause.items() if dt[k] < 0},
+                pdf=["상품명", "이익 변화", "가장 큰 원인", "확인할 것", "판매량", "개당 판매가", "광고비"])
+    out.pick = ("이익 원인을 볼 상품", {str(t.loc[k, "상품명"]) + (f" · {t.loc[k, '계정']}" if b.account == "전체" else ""): dict(was=was, now=now, a=float(p1.loc[k, "광고후이익"]), e={n: float(e.loc[k, n]) for n in names}, z=float(r1.loc[k, "광고후이익"]))
+                                    for k in t.index})
+    return out
+
+
+def waterfall(was: str, now: str, a: float, e: dict, z: float) -> go.Figure:
+    names = list(e)
+    fig = go.Figure(go.Waterfall(x=[was, *names, now], measure=["absolute", *["relative"] * len(names), "total"], y=[a, *e.values(), 0],
+                                 text=[_man(a), *[_w(v) for v in e.values()], _man(z)], textposition="outside", cliponaxis=False,
+                                 increasing=dict(marker_color=C_GOOD), decreasing=dict(marker_color=C_BAD), totals=dict(marker_color=C_MAIN),
+                                 connector=dict(line=dict(color=C_LIGHT)), hovertemplate="%{x}<br>%{y:,.0f}원<extra></extra>"))
+    return _layout(fig, 380, yaxis=dict(title="광고 후 이익(원)", tickformat=",.0f"))
 
 
 def s5_bundle(b: Bundle, ch: str) -> Result:
@@ -649,12 +786,14 @@ def s5_bundle(b: Bundle, ch: str) -> Result:
     n = int(d["주수"].iloc[0])
     ok, bad, _ = coverage(b, ch, "sale", -(n - 1))
     d = d[d["계정"].isin(ok)] if ok else d
-    g = d[d["원가연결률(%)"].fillna(0) >= COST_OK * 100].groupby(["key", "계정", "채널", "상품명", "구성수량"], as_index=False)[["판매량", "판매수량(낱개)", "순매출", "공헌이익"]].sum()
+    g = d[d["원가연결률(%)"].fillna(0) >= COST_OK * 100].groupby(["key", "계정", "채널", "상품명", "구성수량"], as_index=False)[["판매량", "판매수량(낱개)", "순매출", "원가", "판매수수료", "물류비", "나눈비용", "공헌이익"]].sum()
     g = g[(g["판매량"] >= 3) & (g["순매출"] > 0) & (g["구성수량"] > 0)]
     g["건당"] = g["공헌이익"] / g["판매량"]
     g["낱개당"] = g["공헌이익"] / g["판매수량(낱개)"].replace(0, np.nan)
     g["판매가"] = g["순매출"] / g["판매량"]
     g["율"] = g["공헌이익"] / g["순매출"]
+    for c in ("원가", "판매수수료", "물류비", "나눈비용"):
+        g["건_" + c] = g[c] / g["판매량"]
     rows, fl = [], []
     for (k, ac, c), x in g.groupby(["key", "계정", "채널"]):
         if x["구성수량"].nunique() < 2:
@@ -671,25 +810,28 @@ def s5_bundle(b: Bundle, ch: str) -> Result:
                 v = f"{prev['구성수량']:.0f}개보다 덜 남음"
             elif q["구성수량"] == best["구성수량"]:
                 v = "밀 묶음"
-            rows.append((k, ac, c, q["상품명"], q["구성수량"], q["판매량"], q["판매가"], q["건당"], q["낱개당"], q["율"], v))
+            rows.append((k, ac, c, q["상품명"], q["구성수량"], q["판매량"], q["판매가"], q["건당"], q["낱개당"], q["율"], v, q["판매량"] / x["판매량"].sum(), q["건_원가"], q["건_판매수수료"], q["건_물류비"], q["건_나눈비용"]))
             if prev is None or q["건당"] > prev["건당"]:
                 prev = q
         gain = (best["건당"] - main["건당"]) * main["판매량"] * 0.2 / n if best["구성수량"] != main["구성수량"] and best["건당"] > 0 else 0
         fl.append((k, x["상품명"].iloc[0], best, main, gain, any(r[0] == k and r[1] == ac and r[2] == c and ("덜 남음" in r[10] or "손해" in r[10]) for r in rows)))
     if not rows:
         return _none("S5", f"최근 {n}주에 구성 수량이 다른 옵션이 2종류 이상(각 3건 이상) 팔린 상품이 없습니다.", _cau(bad))
-    tbl = pd.DataFrame(rows, columns=["key", "계정", "채널", "상품명", "구성수량", "판매 건수", "건당 판매가", "건당 공헌이익", "낱개당 이익", "이익률", "판정"])
+    tbl = pd.DataFrame(rows, columns=["key", "계정", "채널", "상품명", "구성수량", "판매 건수", "건당 판매가", "건당 공헌이익", "낱개당 이익", "이익률", "판정", "판매 비중", "건당 원가", "건당 수수료", "건당 물류비", "건당 쿠폰·반품 등"])
     fl.sort(key=lambda z: -z[4])
     push = [z for z in fl if z[4] > 0]
     trap = tbl[tbl["판정"].str.contains("덜 남음|손해")]
     top = [z[0] for z in push][:6] or list(dict.fromkeys(tbl["key"]))[:6]
     order = {k: i for i, k in enumerate(top)}
     v = tbl[tbl["key"].isin(top)].assign(o=lambda z: z["key"].map(order)).sort_values(["o", "구성수량"])
-    fig = _hbar([f"{_short(n1, 14)} {q:.0f}개" for n1, q in zip(v["상품명"], v["구성수량"])], v["건당 공헌이익"],
-                [C_GOOD if j == "밀 묶음" else C_BAD if j else C_LIGHT for j in v["판정"]],
-                [f"{a:,.0f}원 · {q:,.0f}건" + (f" · {j}" if j else "") for a, q, j in zip(v["건당 공헌이익"], v["판매 건수"], v["판정"])],
-                [f"{n1}<br>{q:.0f}개 묶음 · 판매가 {pr:,.0f}원 · 이익률 {_pct(z)}" for n1, q, pr, z in zip(v["상품명"], v["구성수량"], v["건당 판매가"], v["이익률"])],
-                "한 건 팔 때 공헌이익(광고비 전, 원)")
+    jc = [C_GOOD if j == "밀 묶음" else C_BAD if j else C_LIGHT for j in v["판정"]]
+    pan = Panels([f"{_short(n1, 18)} {q:.0f}개" + (f" · {j}" if j else "") for n1, q, j in zip(v["상품명"], v["구성수량"], v["판정"])],
+                 [panel_col("판매 비중", v["판매 비중"], [f"{_pct(z, 0)} ({q:,.0f}건)" for z, q in zip(v["판매 비중"], v["판매 건수"])], C_LIGHT),
+                  panel_col("건당 판매가", v["건당 판매가"], [f"{z:,.0f}원" for z in v["건당 판매가"]], C_LIGHT),
+                  panel_col("건당 물류비", v["건당 물류비"], [f"{z:,.0f}원" for z in v["건당 물류비"]], C_LIGHT),
+                  panel_col("한 건 팔면 남는 돈", v["건당 공헌이익"], [f"{z:,.0f}원 ({_pct(w, 0)})" for z, w in zip(v["건당 공헌이익"], v["이익률"])], jc)],
+                 [f"<b>{n1}</b><br>{q:.0f}개 묶음<br>원가 {c0:,.0f} · 수수료 {f0:,.0f} · 물류비 {l0:,.0f} · 쿠폰·반품 등 {e0:,.0f}" for n1, q, c0, f0, l0, e0 in
+                  zip(v["상품명"], v["구성수량"], v["건당 원가"], v["건당 수수료"], v["건당 물류비"], v["건당 쿠폰·반품 등"])], "남는 돈 = 공헌이익(광고비 전). 초록 = 밀 묶음, 빨강 = 작은 묶음보다 덜 남거나 손해.")
     sm = []
     if push:
         z = push[0]
@@ -701,11 +843,12 @@ def s5_bundle(b: Bundle, ch: str) -> Result:
     act = [f"{_n(z[1])}: {z[2]['구성수량']:.0f}개 묶음을 대표 옵션·광고 옵션으로 (주문 20%만 옮겨도 주 +{_man(z[4])})" for z in push[:2]]
     if len(trap):
         act.append(f"{_n(trap.iloc[0]['상품명'])} {trap.iloc[0]['구성수량']:.0f}개: 판매가 올리거나 쿠폰 축소 (배송비 구간 확인)")
-    tbl["이익률"] = tbl["이익률"].map(_pct)
-    return _res("S5", f"묶음별 건당 이익 (최근 {n}주)", fig, tbl.drop(columns="key"), sm, act,
+    tbl = tbl[["판정", "상품명", "구성수량", "판매 건수", "판매 비중", "건당 판매가", "건당 원가", "건당 수수료", "건당 물류비", "건당 쿠폰·반품 등", "건당 공헌이익", "이익률", "낱개당 이익", "채널", "계정", "key"]]
+    return _res("S5", f"묶음별 건당 이익 (최근 {n}주)", None, tbl.drop(columns="key"), sm, act,
                 _cau(bad, "광고비는 옵션별로 정확히 나눌 수 없어 넣지 않았습니다. 쿠폰·반품 등은 옵션 매출 비율로 나눴습니다. 로켓배송은 대상이 아닙니다."),
                 bars=([f"{_short(n1, 14)} {q:.0f}개" for n1, q in zip(v["상품명"], v["구성수량"])], list(v["건당 공헌이익"]), C_MAIN),
-                marks={z[0]: {"묶음": f"{z[2]['구성수량']:.0f}개 묶음"} for z in push})
+                marks={z[0]: {"묶음": f"{z[2]['구성수량']:.0f}개 묶음"} for z in push}, panels=pan, fmt={"이익률": "p1", "판매 비중": "p0"},
+                pdf=["판정", "상품명", "구성수량", "판매 건수", "건당 판매가", "건당 물류비", "건당 공헌이익"])
 
 
 # ---------- 트래픽 분석 ----------
@@ -714,23 +857,137 @@ def _traffic(b: Bundle, ch: str, key: str, lo: int):
     if not ok:
         return None, _short_data(key, bad, "traffic"), bad, est
     d = _pick(b, "T_상품주차", ch)
-    return d[d["계정"].isin(ok)], None, bad, est & ok
+    d = d[d["계정"].isin(ok)].copy()
+    # 자료가 없는 채널의 주문이 섞이면 비율이 틀어진다: 장바구니가 있는 행·매출이 있는 행의 주문을 따로 센다
+    cart = d["장바구니기준방문자"].fillna(0) > 0
+    d["장바구니기준주문"] = d["주문"].where(cart, 0)
+    d["장바구니"] = d["장바구니"].where(cart)
+    d["매출기준주문"] = d["주문"].where(d["판매가매출"].fillna(0) > 0, 0)
+    win = d["아이템위너(%)"].notna()
+    d["위너기준조회"] = d["조회"].where(win, 0)
+    d["위너조회"] = (d["아이템위너(%)"] / 100 * d["조회"]).where(win, 0)
+    return d, None, bad, est & ok
 
 
-def _bench(z: pd.DataFrame) -> pd.DataFrame:
-    """계정별 기준 전환율·장바구니율 = 조회 100회 이상 상품의 중앙값."""
-    x = z[z["조회"] >= MIN_VIEWS]
-    return pd.DataFrame({"cvr_m": x.groupby("acct")["cvr"].median(), "cart_m": x.groupby("acct")["cart"].median(), "pay_m": x.groupby("acct")["pay"].median(),
-                         "aov_m": x.groupby("acct")["aov"].median()})
+def _bench(x: pd.DataFrame) -> pd.DataFrame:
+    """상품마다 비교 기준(cvr_m·cart_m·pay_m·aov_m)을 붙인다.
+
+    비싼 상품은 원래 전환율이 낮다. 그래서 같은 계정에서 주문당 결제액이 절반~2배인 상품 5개 이상의 중앙값과 비교하고,
+    모자라면 가격이 가장 가까운 5개, 그것도 안 되면(판매가를 모름 등) 계정 전체 중앙값을 쓴다. (조회 100회 이상 상품만 기준에 넣음)"""
+    x = x.copy()
+    base = x[x["조회"] >= MIN_VIEWS]
+    out = {}
+    for a, z in x.groupby("acct"):
+        q = base[base["acct"] == a]
+        med = {f"{c}_m": q[c].median() for c in ("cvr", "cart", "pay", "aov")}
+        for k, r in z.iterrows():
+            o = dict(med, ref=f"계정 전체 {len(q)}개", peer=0)
+            if pd.notna(r["aov"]) and r["aov"] > 0:
+                c = q[(q["aov"] > 0) & (q.index != k)]
+                p = c[(c["aov"] >= r["aov"] * PEER_LO) & (c["aov"] <= r["aov"] * PEER_HI)]
+                name = f"비슷한 가격대 {len(p)}개"
+                if len(p) < PEER_MIN:       # 아주 비싸거나 싼 상품: 가격이 가장 가까운 5개
+                    p, name = c.loc[np.log(c["aov"] / r["aov"]).abs().sort_values().index[:PEER_MIN]], f"가격이 가장 가까운 {PEER_MIN}개"
+                if len(p) >= PEER_MIN:
+                    o.update({f"{c}_m": p[c].median() if p[c].notna().sum() >= PEER_MIN else np.nan for c in ("cvr", "cart", "pay")}, ref=name, peer=len(p))
+            out[k] = o
+    cols = ["cvr_m", "cart_m", "pay_m", "aov_m", "ref", "peer"]
+    return x.join(pd.DataFrame.from_dict(out, orient="index", columns=cols) if out else pd.DataFrame(columns=cols, index=x.index))
 
 
 def _tagg(d: pd.DataFrame, lo: int, hi: int) -> pd.DataFrame:
-    x = _sum(d, lo, hi, T_NUM)
+    x = _sum(d, lo, hi, [*T_NUM, "장바구니기준주문", "매출기준주문", "위너기준조회", "위너조회"])
     x["cvr"] = _safe(x["주문"], x["조회"])
     x["cart"] = _safe(x["장바구니"], x["장바구니기준방문자"])
-    x["pay"] = _safe(x["주문"], x["장바구니"])
-    x["aov"] = _safe(x["판매가매출"].where(x["판매가매출"] > 0), x["주문"])      # 판매 자료가 없는 상품은 0원이 아니라 빈칸
+    x["pay"] = _safe(x["장바구니기준주문"], x["장바구니"])
+    x["aov"] = _safe(x["판매가매출"].where(x["판매가매출"] > 0), x["매출기준주문"])      # 판매 자료가 없는 상품은 0원이 아니라 빈칸
+    x["win"] = _safe(x["위너조회"], x["위너기준조회"])
+    x["ctr"] = _safe(x["광고클릭"], x["광고노출"])
     return x
+
+
+STAGE_FIX = {"유입": "광고 노출·검색 순위·품절 여부 확인", "장바구니": "상세페이지 상단·가격·리뷰 점검 (담기 전에 이탈)", "결제": "쿠폰·배송비·도착 예정일·옵션 가격 확인 (담고도 안 삼)",
+             "전환": "가격·리뷰·상세페이지 점검", "막힘 없음": ""}
+NO_CART = "로켓배송은 쿠팡 비즈니스 인사이트에 장바구니 자료가 없어 '장바구니'와 '결제'를 나눌 수 없습니다. 대신 조회 → 주문 전환율로 판정하고, 광고 클릭률을 함께 보여 줍니다."
+
+
+def _stage_fix(stage: str, win) -> str:
+    t = STAGE_FIX.get(stage, "")
+    if stage in ("장바구니", "결제", "전환") and pd.notna(win) and win < WIN_OK:
+        return f"아이템위너 {win:.0%} → 가격부터 맞춰 위너 되찾기 · 그다음 {t}"
+    return t
+
+
+def t1_panels(x: pd.DataFrame, now: str, was: str) -> Panels:
+    """상품 × (유입 · 장바구니 · 결제 · 전환). x = t1_stage가 만든 상품별 표."""
+    has = x["cart"].notna().any()
+    red = lambda k: [C_BAD if s == k else C_LIGHT for s in x["s"]]      # noqa: E731
+    cols = [panel_col("① 유입 (조회)", x["조회"].fillna(0), [f"{v:,.0f}" + (f" ({v / p - 1:+.0%})" if e and pd.notna(p) and p > 0 else "") for v, p, e in zip(x["조회"].fillna(0), x["조회0"], x["cmp"])], red("유입"), x["조회0"].where(x["cmp"]))]
+    if has:
+        cols += [panel_col("② 장바구니율", x["cart"], [_pct(v) for v in x["cart"]], red("장바구니"), x["r_cart"]),
+                 panel_col("③ 담은 뒤 결제율", x["pay"], [_pct(v, 0) for v in x["pay"]], red("결제"), x["r_pay"])]
+    else:
+        cols += [panel_col("광고 클릭률", x["ctr"], [_pct(v, 2) for v in x["ctr"]], C_LIGHT)]
+    cols += [panel_col("구매 전환율", x["cvr"], [_pct(v, 2) for v in x["cvr"]], [C_BAD if s in ("전환", "장바구니", "결제") else C_LIGHT for s in x["s"]] if not has else red("전환"), x["r_cvr"]),
+             panel_col("놓친 매출/주", x["imp"], [_man(v) if v >= 1 else "-" for v in x["imp"]], C_WARN)]
+    return Panels([_short(n, 20) + ("" if s == "막힘 없음" else f" · {s}") for n, s in zip(x["상품명"], x["s"])], cols, [f"<b>{n}</b><br>{w}<br>기준: {r}" for n, w, r in zip(x["상품명"], x["why"], x["r_lbl"])],
+                  f"막대 = {now}, 세로선 = 비교 기준(유입은 {was}, 비율은 {was} 또는 비슷한 가격대 상품의 중앙값). 빨강 = 막힌 단계. 막대가 세로선보다 짧을수록 많이 뒤처진 단계입니다.")
+
+
+T1_MODES = ["막힌 상품", "유입 막힘", "장바구니 막힘", "결제 막힘", "전환 막힘", "조회 많은 상품"]
+
+
+def t1_modes(x: pd.DataFrame) -> list[str]:
+    return [m for m in T1_MODES if m == "조회 많은 상품" or (m == "막힌 상품" and (x["s"] != "막힘 없음").any()) or m.split(" ")[0] in set(x["s"])]
+
+
+def t1_rows(x: pd.DataFrame, mode: str, n: int = 15) -> pd.DataFrame:
+    if mode == "조회 많은 상품":
+        return x.sort_values("조회", ascending=False).head(n)
+    y = x[x["s"] != "막힘 없음"] if mode == "막힌 상품" else x[x["s"] == mode.split(" ")[0]]
+    return y.sort_values("imp", ascending=False).head(n)
+
+
+def weekly_funnel(b: Bundle, ch: str, d: pd.DataFrame) -> pd.DataFrame:
+    """상품 하나 자세히 보기용: 상품 × 주 단계별 숫자. 자료가 빠지거나 추정인 주를 표시한다."""
+    cols = ["방문자", "조회", "장바구니기준방문자", "장바구니", "장바구니기준주문", "주문", "광고노출", "광고클릭", "판매가매출", "매출기준주문", "위너조회", "위너기준조회"]
+    w = d.groupby(["key", "계정", "상품명", "주차순번", "주차"], as_index=False)[cols].sum()
+    c = b.sheets["자료상태"]
+    c = c if ch == "전체" else c[c["채널"] == ch]
+    est = {(a, int(i)) for a, i, e in zip(c["계정"], c["주차순번"], c["유입추정"].astype(str)) if e == "Y"}
+    w["추정"] = [(a, int(i)) in est for a, i in zip(w["계정"], w["주차순번"])]
+    w["장바구니율"], w["결제율"] = _safe(w["장바구니"], w["장바구니기준방문자"]), _safe(w["장바구니기준주문"], w["장바구니"])
+    w["전환율"], w["클릭률"], w["위너"] = _safe(w["주문"], w["조회"]), _safe(w["광고클릭"], w["광고노출"]), _safe(w["위너조회"], w["위너기준조회"])
+    return w.sort_values(["key", "주차순번"])
+
+
+def item_fig(w: pd.DataFrame) -> go.Figure:
+    """상품 하나의 주차별 유입 · 장바구니율 · 결제율 · 전환율."""
+    has = w["장바구니율"].notna().any()
+    ms = [("① 조회", "조회", "")] + ([("② 장바구니율", "장바구니율", "p1"), ("③ 담은 뒤 결제율", "결제율", "p0")] if has else [("광고 클릭률", "클릭률", "p2")]) + [("구매 전환율", "전환율", "p2")]
+    fig = make_subplots(rows=1, cols=len(ms), horizontal_spacing=0.04, subplot_titles=[m[0] for m in ms])
+    for i, (_, c, k) in enumerate(ms, 1):
+        fig.add_bar(x=w["주차"].astype(str).str.replace(" ", "<br>"), y=w[c], text=[fmt_value(v, k) for v in w[c]], textposition="outside", cliponaxis=False, row=1, col=i, hovertemplate="%{x}<br>%{text}<extra></extra>",
+                    marker=dict(color=[C_MAIN if j == len(w) - 1 else C_LIGHT for j in range(len(w))], pattern=dict(shape=["/" if e else "" for e in w["추정"]], fgcolor="#FFFFFF")))
+        top = w[c].max()
+        fig.update_yaxes(range=[0, (top if pd.notna(top) and top > 0 else 1) * 1.25], showticklabels=False, showgrid=False, row=1, col=i)
+    _layout(fig, 250)
+    fig.update_layout(margin=dict(l=5, r=5, t=40, b=40))
+    fig.update_xaxes(showgrid=False, tickfont=dict(size=10), tickangle=0)
+    return fig
+
+
+def item_steps(q: pd.Series, now: str, was: str) -> pd.DataFrame:
+    """상품 하나의 단계별 대조표: 그 전 · 최근 · 변화 · 기준 · 판정."""
+    rows = [("① 조회", q["조회0"], q["조회"], np.nan, "", "유입")]
+    if pd.notna(q["cart"]):
+        rows += [("② 장바구니율", q["cart0"], q["cart"], q["cart_m"], "p1", "장바구니"), ("③ 담은 뒤 결제율", q["pay0"], q["pay"], q["pay_m"], "p0", "결제")]
+    rows += [("구매 전환율", q["cvr0"], q["cvr"], q["cvr_m"], "p2", "전환"), ("주문당 결제액", q["aov0"], q["aov"], np.nan, "", "")]
+    out = []
+    for n, a, z, m, k, st in rows:
+        d = z / a - 1 if pd.notna(a) and pd.notna(z) and a > 0 else np.nan
+        out.append({"단계": n, was: fmt_value(a, k), now: fmt_value(z, k), "변화": fmt_value(d, "s0"), "비교 상품": fmt_value(m, k), "판정": "막힘" if st and st == q["s"] else ""})
+    return pd.DataFrame(out)
 
 
 EST_NOTE = "인사이트를 월 단위로 올린 주는 날짜로 나눈 추정값이라 주별 변화 판정에서 뺐습니다. 월~일 파일을 올리면 정확해집니다."
@@ -743,64 +1000,76 @@ def t1_stage(b: Bundle, ch: str) -> Result:
         return f
     m = _meta(d)
     r, p = _tagg(d, -(h - 1), 0), _tagg(d, -(2 * h - 1), -h)
-    x = r.join(p[["조회", "cvr", "cart", "pay", "aov"]], rsuffix="0", how="outer").join(m[["상품명", "계정", *ID_COLS]])
-    x = x.rename(columns={"계정": "acct"})
-    x = x.join(_bench(x), on="acct")
-    x = x[(x["조회"].fillna(0) >= MIN_VIEWS) | (x["조회0"].fillna(0) >= MIN_VIEWS * 2)]
+    x = r.join(p[["조회", "장바구니", "주문", "cvr", "cart", "pay", "aov", "win"]], rsuffix="0", how="outer").join(m[["상품명", "계정", *ID_COLS]])
+    x = _bench(x.rename(columns={"계정": "acct"}))
+    x = x[(x["조회"].fillna(0) >= MIN_VIEWS) | (x["조회0"].fillna(0) >= MIN_VIEWS * 2)].copy()
     now, was = _span(b)
     if x.empty:
         return _none("T1", f"{now} 조회가 {MIN_VIEWS}회 이상인 상품이 없어 판정하지 않았습니다.", _cau(bad))
-    fix = {"유입": "광고 노출·검색 순위·품절 여부 확인", "장바구니": "상세페이지 상단·가격·리뷰 점검 (담기 전에 이탈)", "결제": "쿠폰·배송비·도착 예정일·옵션 가격 확인 (담고도 안 삼)",
-           "전환": "가격·리뷰·상세페이지 점검", "막힘 없음": ""}
     rows = {}
     for k, q in x.iterrows():
-        own = q["acct"] not in est and q["조회0"] >= MIN_VIEWS     # 이전 자기 값과 비교할 수 있나
+        sure = q["acct"] not in est                                # 이전 자기 값과 비교할 수 있나
+        own = sure and q["조회0"] >= MIN_VIEWS
         v1, v0 = q["조회"] if pd.notna(q["조회"]) else 0, q["조회0"] if pd.notna(q["조회0"]) else 0
         aov = next((z for z in (q["aov"], q["aov0"], q["aov_m"]) if pd.notna(z)), 0)
         c1 = q["cvr"]
         cand = []
-        if q["acct"] not in est and v0 >= MIN_VIEWS and v1 <= v0 * 0.75:
+        if sure and v0 >= MIN_VIEWS and v1 <= v0 * 0.75:
             base = q["cvr0"] if pd.notna(q["cvr0"]) else q["cvr_m"]
             cand.append(("유입", (v0 - v1) * (base or 0) * (aov or 0), f"조회 {v0:,.0f} → {v1:,.0f} ({v1 / v0 - 1:+.0%})"))
-        if v1 >= MIN_VIEWS and pd.notna(c1):
-            use_own = own and pd.notna(q["cvr0"]) and q["cvr0"] > 0
-            ref = q["cvr0"] if use_own else q["cvr_m"]
-            lbl = f"{was} " if use_own else "계정 중앙값 "
-            if use_own and not c1 < ref * STEP and pd.notna(q["cvr_m"]):   # 예전부터 낮았던 상품은 계정 기준으로 한 번 더
-                ref, lbl = q["cvr_m"], "계정 중앙값 "
-            hi = wilson(q["주문"], v1)[1]
-            if pd.notna(ref) and ref > 0 and c1 < ref * STEP and hi < ref:
-                own2 = lbl.startswith(was)
-                cr, pr = (q["cart0"], q["pay0"]) if own2 else (q["cart_m"], q["pay_m"])
-                rc = q["cart"] / cr if pd.notna(q["cart"]) and pd.notna(cr) and cr > 0 else np.nan
-                rp = q["pay"] / pr if pd.notna(q["pay"]) and pd.notna(pr) and pr > 0 else np.nan
-                if pd.notna(rc) and pd.notna(rp):
-                    s = "장바구니" if rc <= rp else "결제"
-                    det = f"장바구니율 {_pct(q['cart'])} (기준 {_pct(cr)})" if s == "장바구니" else f"담은 뒤 결제 {_pct(q['pay'], 0)} (기준 {_pct(pr, 0)})"
-                else:
-                    s, det = "전환", ""
-                cand.append((s, (ref - c1) * v1 * (aov or 0), f"전환율 {_pct(c1, 2)} ({lbl}{_pct(ref, 2)})" + (f" · {det}" if det else "")))
+        use_own = bool(own and pd.notna(q["cvr0"]) and q["cvr0"] > 0)
+        if use_own and not (pd.notna(c1) and c1 < q["cvr0"] * STEP) and pd.notna(q["cvr_m"]):   # 예전부터 낮았던 상품은 비슷한 상품과 한 번 더
+            use_own = False
+        rc0, rp0, ref = (q["cart0"], q["pay0"], q["cvr0"]) if use_own else (q["cart_m"], q["pay_m"], q["cvr_m"])
+        lbl = was if use_own else q["ref"] + " 중앙값"
+        if v1 >= MIN_VIEWS and pd.notna(c1) and pd.notna(ref) and ref > 0 and c1 < ref * STEP and wilson(q["주문"], v1)[1] < ref:
+            rc = q["cart"] / rc0 if pd.notna(q["cart"]) and pd.notna(rc0) and rc0 > 0 else np.nan
+            rp = q["pay"] / rp0 if pd.notna(q["pay"]) and pd.notna(rp0) and rp0 > 0 else np.nan
+            if pd.notna(rc) and pd.notna(rp):
+                s = "장바구니" if rc <= rp else "결제"
+                det = f" · 장바구니율 {_pct(q['cart'])} (기준 {_pct(rc0)}) · 담은 뒤 결제율 {_pct(q['pay'], 0)} (기준 {_pct(rp0, 0)})"
+            else:
+                s, det = "전환", ""
+            cand.append((s, (ref - c1) * v1 * (aov or 0), f"전환율 {_pct(c1, 2)} ({lbl} {_pct(ref, 2)}){det}"))
         cand.sort(key=lambda z: -z[1])
-        rows[k] = cand[0] if cand else ("막힘 없음", 0.0, f"조회 {v1:,.0f} · 전환율 {_pct(c1, 2)}")
-    x["s"], x["imp"], x["why"] = [rows[k][0] for k in x.index], [rows[k][1] / h for k in x.index], [rows[k][2] for k in x.index]
-    y = x[x["s"] != "막힘 없음"].sort_values("imp", ascending=False)
+        rows[k] = (*(cand[0] if cand else ("막힘 없음", 0.0, f"조회 {v1:,.0f} · 전환율 {_pct(c1, 2)}")), rc0, rp0, ref, lbl)
+    for i, c in enumerate(("s", "imp", "why", "r_cart", "r_pay", "r_cvr", "r_lbl")):
+        x[c] = [rows[k][i] for k in x.index]
+    x["imp"], x["cmp"] = x["imp"] / h, ~x["acct"].isin(est)
+    x["fix"] = [_stage_fix(s, w) for s, w in zip(x["s"], x["win"])]
+    y = x.sort_values(["imp", "조회"], ascending=False)
+    blk = y[y["s"] != "막힘 없음"]
     cnt = x["s"].value_counts()
-    tbl = pd.DataFrame({"막힌 단계": y["s"], "상품명": y["상품명"], "근거": y["why"], "놓친 매출/주(추정)": y["imp"], "할 일": y["s"].map(fix), "조회": y["조회"], "계정": y["acct"],
-                        "ID": [_ids(z) for _, z in y.iterrows()]}).reset_index(drop=True)
-    marks = {k: {"막힌단계": s, "근거": w} for k, s, w in zip(x.index, x["s"], x["why"])}
-    cau = _cau(bad, EST_NOTE if est else "", "놓친 매출은 기준 수준이었다면 났을 매출로 계산한 추정치입니다.")
-    if y.empty:
-        z = _none("T1", f"막힌 상품이 없습니다 (판정한 상품 {len(x)}개).", cau)
-        z.marks = marks
-        return z
-    col = {"유입": C_MAIN, "장바구니": C_WARN, "결제": C_BAD, "전환": C_BAD}
-    v = y.head(12)
-    fig = _hbar([_short(n, 18) for n in v["상품명"]], v["imp"], [col[s] for s in v["s"]], [f"{s} · {_man(i)}/주" for s, i in zip(v["s"], v["imp"])],
-                [f"{n}<br>{w}" for n, w in zip(v["상품명"], v["why"])], "놓친 매출(원/주, 추정)", None)
-    sm = ["막힌 단계: " + " · ".join(f"{k} {cnt[k]}개" for k in ("유입", "장바구니", "결제", "전환") if cnt.get(k)) + f" (판정한 {len(x)}개 중)",
-          f"가장 큰 손실: {_n(y.iloc[0]['상품명'])} — {y.iloc[0]['s']}, {y.iloc[0]['why']}"]
-    return _res("T1", f"상품별 막힌 단계 ({now})", fig, tbl, sm, [f"{_n(q['상품명'])}: {q['할 일']}" for _, q in tbl.head(3).iterrows()], cau,
-                bars=([_short(n, 18) for n in v["상품명"]], list(v["imp"]), C_MAIN), marks=marks)
+    has = x["cart"].notna()
+    chg = (_safe(y["조회"], y["조회0"]) - 1).where(y["cmp"])
+    tbl = {"막힌 단계": y["s"], "상품명": y["상품명"], "할 일": y["fix"], "놓친 매출/주(추정)": y["imp"], f"조회({was})": y["조회0"], f"조회({now})": y["조회"], "조회 변화": chg}
+    if has.any():
+        tbl |= {"장바구니 담은 수": y["장바구니"].where(y["cart"].notna()), "장바구니율": y["cart"], "장바구니율 기준": y["r_cart"], "담은 뒤 결제율": y["pay"], "결제율 기준": y["r_pay"]}
+    tbl |= {"주문": y["주문"], "구매 전환율": y["cvr"], "전환율 기준": y["r_cvr"], "비교 기준": y["r_lbl"], "주문당 결제액": y["aov"], "광고 클릭": y["광고클릭"], "광고 클릭률": y["ctr"]}
+    if y["win"].notna().any():
+        tbl["아이템위너"] = y["win"]
+    tbl |= {"근거": y["why"], "계정": y["acct"], "ID": _idcol(y, y.index)}
+    tbl = pd.DataFrame(tbl).reset_index(drop=True)
+    fmt = {"조회 변화": "s0", "장바구니율": "p1", "장바구니율 기준": "p1", "담은 뒤 결제율": "p0", "결제율 기준": "p0", "구매 전환율": "p2", "전환율 기준": "p2", "광고 클릭률": "p2", "아이템위너": "p0"}
+    st = list(y["s"])
+    hl = {c: [i for i, z in enumerate(st) if z == k] for c, k in ((f"조회({now})", "유입"), ("장바구니율", "장바구니"), ("담은 뒤 결제율", "결제"), ("구매 전환율", "전환")) if c in tbl}
+    marks = {k: {"막힌단계": s, "근거": w, "막힘할일": z} for k, s, w, z in zip(x.index, x["s"], x["why"], x["fix"])}
+    nos = int((x["s"] != "막힘 없음").mul(x["aov"].isna() & x["aov0"].isna()).sum())
+    cau = _cau(bad, f"막힌 상품 중 {nos}개는 판매 자료가 연결되지 않아 놓친 매출을 계정 중앙값 주문당 결제액으로 계산했습니다." if nos else "", NO_CART if not has.any() else (f"{int((~has).sum())}개 상품은 장바구니 자료가 없어(로켓배송 등) 전환율로만 판정했습니다." if (~has).any() else ""), EST_NOTE if est else "",
+               "놓친 매출은 기준 수준이었다면 났을 매출로 계산한 추정치입니다. 담은 뒤 결제율은 바로구매 주문도 들어가 100%를 넘을 수 있습니다." if has.any() else "놓친 매출은 기준 수준이었다면 났을 매출로 계산한 추정치입니다.")
+    data = x.drop(columns=[c for c in ID_COLS if c in x])
+    mode = t1_modes(data)[0]
+    v = t1_rows(data, mode, 12)
+    if len(blk):
+        top = blk.iloc[0]
+        sm = ["막힌 단계: " + " · ".join(f"{k} {cnt[k]}개" for k in ("유입", "장바구니", "결제", "전환") if cnt.get(k)) + f" (판정한 {len(x)}개 중)", f"가장 큰 손실: {_n(top['상품명'])} — {top['s']}, {top['why']}"]
+        act = [f"{_n(q['상품명'])}: {q['fix']}" for _, q in blk.head(3).iterrows()]
+    else:
+        sm, act = [f"막힌 상품이 없습니다 (판정한 상품 {len(x)}개)."], []
+    res = _res("T1", f"상품별 유입 · 장바구니 · 결제 ({now})", None, tbl, sm, act, cau, bars=([_short(n, 18) for n in v["상품명"]], list(v["imp"]), C_MAIN), marks=marks, fmt=fmt, hl=hl, panels=t1_panels(v, now, was),
+               pdf=["막힌 단계", "상품명", "할 일", f"조회({now})", *(["장바구니율", "담은 뒤 결제율"] if has.any() else ["광고 클릭률"]), "구매 전환율", "놓친 매출/주(추정)"])
+    res.stage, res.weekly, res.span = data, weekly_funnel(b, ch, d[d["key"].isin(x.index)]), (now, was)
+    return res
 
 
 def _recent(b: Bundle) -> int:
@@ -812,8 +1081,7 @@ def t2_hero(b: Bundle, ch: str) -> Result:
     d, f, bad, est = _traffic(b, ch, "T2", -(n - 1))
     if f:
         return f
-    x = _tagg(d, -(n - 1), 0).join(_meta(d)).rename(columns={"계정": "acct"})
-    x = x.join(_bench(x), on="acct")
+    x = _bench(_tagg(d, -(n - 1), 0).join(_meta(d)).rename(columns={"계정": "acct"}))
     vm = x[x["조회"] > 0].groupby("acct")["조회"].quantile(0.8).rename("vq")
     x = x.join(vm, on="acct")
     x["lo"] = [wilson(o, v)[0] for o, v in zip(x["주문"], x["조회"])]
@@ -821,27 +1089,38 @@ def t2_hero(b: Bundle, ch: str) -> Result:
     base = x[(x["조회"] >= 50) & (x["주문"] >= 5) & (x["조회"] < x["vq"]) & (x["lo"] > x["cvr_m"])]
     nosale = base[~(base["판매가매출"] > 0)]
     y = base[(base["판매가매출"] > 0) & (base["mg"].fillna(0.05) >= 0.03)].copy()
-    cau = _cau(bad, "전환율의 80% 신뢰 구간 아래쪽도 계정 중앙값보다 높은 상품만 골라, 조회가 적어 우연히 높게 나온 상품을 뺐습니다.",
+    cau = _cau(bad, "전환율의 80% 신뢰 구간 아래쪽도 비교 기준(비슷한 가격대 상품의 중앙값)보다 높은 상품만 골라, 조회가 적어 우연히 높게 나온 상품을 뺐습니다.",
                f"인사이트에는 주문이 있는데 판매 자료가 연결되지 않은 {len(nosale)}개는 이익을 알 수 없어 뺐습니다." if len(nosale) else "",
                "" if n >= 4 else f"{n}주 자료뿐이라 4주 이상 파일로 한 번 더 확인하세요.")
     if y.empty:
         thin = len(base) - len(nosale)
         more = f" 전환율은 높지만 광고 후 이익률이 3%보다 낮은 상품이 {thin}개 있습니다." if thin else ""
-        return _none("T2", f"조건(주문 5건 이상 · 전환율이 계정 중앙값보다 확실히 높음 · 이익률 3% 이상)에 맞는 후보가 없습니다.{more}", cau)
+        return _none("T2", f"조건(주문 5건 이상 · 전환율이 비슷한 가격대 상품보다 확실히 높음 · 이익률 3% 이상)에 맞는 후보가 없습니다.{more}", cau)
     y["gain"] = y["조회"] * 0.5 / n * y["cvr"] * y["aov"]
+    y["gp"] = y["gain"] * _safe(y["공헌이익"], y["판매가매출"]).where(y["ok"].fillna(0) >= COST_OK)
+    y["ads"] = _safe(y["광고클릭"], y["방문자"]).clip(upper=1)
     y = y.sort_values("gain", ascending=False)
-    tbl = pd.DataFrame({"상품명": y["상품명"], "전환율": y["cvr"].map(lambda z: _pct(z, 2)), "계정 중앙값": y["cvr_m"].map(lambda z: _pct(z, 2)), "조회": y["조회"], "주문": y["주문"],
-                        "광고 후 이익률": y["mg"].map(lambda z: "원가 확인 필요" if pd.isna(z) else _pct(z)), "조회 +50%면 매출/주": y["gain"], "계정": y["acct"],
-                        "ID": [_ids(z) for _, z in y.iterrows()]}).reset_index(drop=True)
+    has = y["cart"].notna().any()
+    tbl = {"상품명": y["상품명"], "조회 +50%면 매출/주": y["gain"], "그때 공헌이익/주(추가 광고비 전)": y["gp"], "조회": y["조회"], "주문": y["주문"], "구매 전환율": y["cvr"], "전환율 기준": y["cvr_m"], "기준 대비": _safe(y["cvr"], y["cvr_m"])}
+    if has:
+        tbl |= {"장바구니 담은 수": y["장바구니"].where(y["cart"].notna()), "장바구니율": y["cart"], "장바구니율 기준": y["cart_m"], "담은 뒤 결제율": y["pay"], "결제율 기준": y["pay_m"]}
+    tbl |= {"비교 기준": y["ref"], "주문당 결제액": y["aov"], "광고 후 이익률": y["mg"], "광고 클릭 비중": y["ads"], "4주 매출": y["판매가매출"], "계정": y["acct"], "ID": _idcol(y, y.index)}
+    tbl = pd.DataFrame(tbl).rename(columns={"4주 매출": f"{n}주 매출"}).reset_index(drop=True)
     v = y.head(12)
-    fig = _hbar([_short(z, 18) for z in v["상품명"]], v["gain"], [C_GOOD] * len(v),
-                [f"+{_man(g)}/주 · 전환율 {_pct(c)} ({c / m:.1f}배) · 조회 {q:,.0f}" for g, c, m, q in zip(v["gain"], v["cvr"], v["cvr_m"], v["조회"])],
-                [f"{a}<br>주문 {o:,.0f}건" for a, o in zip(v["상품명"], v["주문"])], "조회가 50% 늘면 더 날 매출(원/주, 추정)", None)
+    cols = [panel_col("조회 (아직 적음)", v["조회"], [f"{z:,.0f}" for z in v["조회"]], C_LIGHT)]
+    if has:
+        cols += [panel_col("장바구니율", v["cart"], [_pct(z) for z in v["cart"]], C_LIGHT, v["cart_m"]), panel_col("담은 뒤 결제율", v["pay"], [_pct(z, 0) for z in v["pay"]], C_LIGHT, v["pay_m"])]
+    cols += [panel_col("구매 전환율", v["cvr"], [f"{_pct(c, 2)} ({c / m:.1f}배)" for c, m in zip(v["cvr"], v["cvr_m"])], C_GOOD, v["cvr_m"]),
+             panel_col("광고 후 이익률", v["mg"], [_pct(z, 0) for z in v["mg"]], C_LIGHT),
+             panel_col("조회 +50%면 매출/주", v["gain"], [f"+{_man(z)}" for z in v["gain"]], C_GOOD)]
     t = y.iloc[0]
-    return _res("T2", f"히어로 후보 (최근 {n}주)", fig, tbl,
-                [f"유입만 늘리면 클 가능성이 높은 상품 {len(y)}개", f"1순위 {_n(t['상품명'])}: 전환율 {_pct(t['cvr'], 2)} (중앙값의 {t['cvr'] / t['cvr_m']:.1f}배), 조회 {t['조회']:,.0f}회뿐"],
+    return _res("T2", f"히어로 후보 (최근 {n}주)", None, tbl,
+                [f"유입만 늘리면 클 가능성이 높은 상품 {len(y)}개", f"1순위 {_n(t['상품명'])}: 전환율 {_pct(t['cvr'], 2)} ({t['ref']} 중앙값의 {t['cvr'] / t['cvr_m']:.1f}배), 조회 {t['조회']:,.0f}회뿐"],
                 [f"{_n(z)}: 단독 캠페인으로 2주 유입 테스트 → 조회 +50%·전환율 유지되면 예산 증액" for z in y["상품명"].head(3)], cau,
-                bars=([_short(z, 18) for z in v["상품명"]], list(v["gain"]), C_GOOD), marks={k: {"후보": True} for k in y.index})
+                bars=([_short(z, 18) for z in v["상품명"]], list(v["gain"]), C_GOOD), marks={k: {"후보": True} for k in y.index},
+                panels=Panels([_short(z, 20) for z in v["상품명"]], cols, [f"<b>{a}</b><br>주문 {o:,.0f}건<br>기준: {r}" for a, o, r in zip(v["상품명"], v["주문"], v["ref"])], "세로선 = 비슷한 가격대 상품의 중앙값. 전환율 막대가 세로선을 넘을수록 유입을 늘릴 가치가 큽니다."),
+                fmt={"구매 전환율": "p2", "전환율 기준": "p2", "기준 대비": "x1", "장바구니율": "p1", "장바구니율 기준": "p1", "담은 뒤 결제율": "p0", "결제율 기준": "p0", "광고 후 이익률": "p1", "광고 클릭 비중": "p0"},
+                pdf=["상품명", "조회", "주문", "구매 전환율", "전환율 기준", "광고 후 이익률", "조회 +50%면 매출/주"])
 
 
 def t3_leak(b: Bundle, ch: str, stage: dict | None = None) -> Result:
@@ -850,15 +1129,15 @@ def t3_leak(b: Bundle, ch: str, stage: dict | None = None) -> Result:
     d, f, bad, est = _traffic(b, ch, "T3", -(n - 1))
     if f:
         return f
-    x = _tagg(d, -(n - 1), 0).join(_meta(d)).rename(columns={"계정": "acct"})
-    x = x.join(_bench(x), on="acct")
+    x = _bench(_tagg(d, -(n - 1), 0).join(_meta(d)).rename(columns={"계정": "acct"}))
     q75 = x[x["조회"] > 0].groupby("acct")["조회"].quantile(0.75).rename("vq")
     x = x.join(q75, on="acct")
     x["hi"] = [wilson(o, v)[1] for o, v in zip(x["주문"], x["조회"])]
     y = x[(x["조회"] >= np.maximum(x["vq"], MIN_VIEWS)) & (x["hi"] < x["cvr_m"]) & (x["cvr"] <= x["cvr_m"] * 0.7)].copy()
-    cau = _cau(bad, "기준은 같은 계정 상품의 전환율 중앙값입니다. 가격대가 높은 상품은 원래 전환율이 낮을 수 있으니 비슷한 가격의 상품과 함께 보세요.")
+    has = x["cart"].notna().any()
+    cau = _cau(bad, "비싼 상품은 원래 전환율이 낮아, 주문당 결제액이 절반~2배인 같은 계정 상품의 중앙값과 비교했습니다 (5개보다 적으면 가격이 가장 가까운 5개, 판매가를 모르면 계정 전체).", "" if has else NO_CART)
     if y.empty:
-        return _none("T3", "조회 상위 25% 상품 중 전환율이 계정 중앙값보다 확실히 낮은 상품은 없습니다.", cau)
+        return _none("T3", "조회 상위 25% 상품 중 전환율이 비슷한 가격대 상품보다 확실히 낮은 상품은 없습니다.", cau)
     y["aov2"] = y["aov"].fillna(y["aov_m"]).fillna(0)
     y["loss"] = (y["cvr_m"] - y["cvr"]) * y["조회"] * y["aov2"] / n
     y["ad"] = _safe(y["광고클릭"], y["방문자"]).clip(upper=1)
@@ -870,20 +1149,34 @@ def t3_leak(b: Bundle, ch: str, stage: dict | None = None) -> Result:
             rc = q["cart"] / q["cart_m"] if pd.notna(q["cart"]) and pd.notna(q["cart_m"]) and q["cart_m"] > 0 else np.nan
             rp = q["pay"] / q["pay_m"] if pd.notna(q["pay"]) and pd.notna(q["pay_m"]) and q["pay_m"] > 0 else np.nan
             st = "" if pd.isna(rc) or pd.isna(rp) else "장바구니" if rc <= rp else "결제"
-        t = {"장바구니": "상세페이지 상단·가격부터 점검 (담기 전에 이탈)", "결제": "쿠폰·배송 조건 확인 (담고도 안 삼)"}.get(st, "가격·리뷰·상세페이지 점검")
-        return ("광고 증액 멈추고 " if pd.notna(q["ad"]) and q["ad"] >= 0.1 else "") + t
-    y["fix"] = [where(k, q) for k, q in y.iterrows()]
-    tbl = pd.DataFrame({"상품명": y["상품명"], "조회": y["조회"], "전환율": y["cvr"].map(lambda z: _pct(z, 2)), "계정 중앙값": y["cvr_m"].map(lambda z: _pct(z, 2)),
-                        "놓친 매출/주(추정)": y["loss"], "광고 클릭 비중": y["ad"].map(lambda z: _pct(z, 0)), "할 일": y["fix"], "계정": y["acct"],
-                        "ID": [_ids(z) for _, z in y.iterrows()]}).reset_index(drop=True)
+        return ("광고 증액 멈추고 " if pd.notna(q["ad"]) and q["ad"] >= 0.1 else "") + _stage_fix(st or "전환", q["win"]), st or "전환"
+    wh = [where(k, q) for k, q in y.iterrows()]
+    y["fix"], y["st"] = [z[0] for z in wh], [z[1] for z in wh]
+    tbl = {"새는 단계": y["st"], "상품명": y["상품명"], "할 일": y["fix"], "놓친 매출/주(추정)": y["loss"], "조회": y["조회"]}
+    if has:
+        tbl |= {"장바구니 담은 수": y["장바구니"].where(y["cart"].notna()), "장바구니율": y["cart"], "장바구니율 기준": y["cart_m"], "담은 뒤 결제율": y["pay"], "결제율 기준": y["pay_m"]}
+    tbl |= {"주문": y["주문"], "구매 전환율": y["cvr"], "전환율 기준": y["cvr_m"], "비교 기준": y["ref"], "주문당 결제액": y["aov"], "광고 클릭 비중": y["ad"]}
+    if y["win"].notna().any():
+        tbl["아이템위너"] = y["win"]
+    tbl = pd.DataFrame(tbl | {"계정": y["acct"], "ID": _idcol(y, y.index)}).reset_index(drop=True)
+    st1 = list(y["st"])
     v = y.head(12)
-    fig = _hbar([_short(z, 18) for z in v["상품명"]], v["loss"], [C_BAD] * len(v), [f"{_man(l)}/주 · 전환율 {_pct(c, 2)}" for l, c in zip(v["loss"], v["cvr"])],
-                [f"{a}<br>조회 {q:,.0f}" for a, q in zip(v["상품명"], v["조회"])], "중앙값만큼만 팔렸다면 더 났을 매출(원/주, 추정)", None)
-    return _res("T3", f"유입 대비 안 팔리는 상품 (최근 {n}주)", fig, tbl,
+    red = lambda k: [C_BAD if z == k else C_LIGHT for z in v["st"]]      # noqa: E731
+    cols = [panel_col("조회", v["조회"], [f"{z:,.0f}" for z in v["조회"]], C_LIGHT)]
+    if has:
+        cols += [panel_col("장바구니율", v["cart"], [_pct(z) for z in v["cart"]], red("장바구니"), v["cart_m"]), panel_col("담은 뒤 결제율", v["pay"], [_pct(z, 0) for z in v["pay"]], red("결제"), v["pay_m"])]
+    cols += [panel_col("구매 전환율", v["cvr"], [_pct(z, 2) for z in v["cvr"]], C_BAD if not has else red("전환"), v["cvr_m"]),
+             panel_col("광고 클릭 비중", v["ad"], [_pct(z, 0) for z in v["ad"]], C_LIGHT), panel_col("놓친 매출/주", v["loss"], [_man(z) for z in v["loss"]], C_WARN)]
+    pan = Panels([_short(z, 20) + (f" · {q}" if has else "") for z, q in zip(v["상품명"], v["st"])], cols, [f"<b>{a}</b><br>주문당 결제액 {_man(c)}<br>기준: {r}" for a, c, r in zip(v["상품명"], v["aov"], v["ref"])],
+                 "세로선 = 비슷한 가격대 상품의 중앙값. 빨강 = 가장 많이 뒤처진 단계.")
+    return _res("T3", f"유입 대비 안 팔리는 상품 (최근 {n}주)", None, tbl,
                 [f"조회는 상위 25%인데 전환율이 낮은 상품 {len(y)}개, 놓친 매출 합계 주 {_man(y['loss'].sum())} (추정)",
-                 f"1순위 {_n(y.iloc[0]['상품명'])}: 조회 {y.iloc[0]['조회']:,.0f}회, 전환율 {_pct(y.iloc[0]['cvr'], 2)} (중앙값 {_pct(y.iloc[0]['cvr_m'], 2)})"],
+                 f"1순위 {_n(y.iloc[0]['상품명'])}: 조회 {y.iloc[0]['조회']:,.0f}회, 전환율 {_pct(y.iloc[0]['cvr'], 2)} ({y.iloc[0]['ref']} 중앙값 {_pct(y.iloc[0]['cvr_m'], 2)})"],
                 [f"{_n(a)}: {c}" for a, c in zip(y["상품명"].head(3), y["fix"])], cau,
-                bars=([_short(z, 18) for z in v["상품명"]], list(v["loss"]), C_BAD), marks={k: {"누수": f} for k, f in zip(y.index, y["fix"])})
+                bars=([_short(z, 18) for z in v["상품명"]], list(v["loss"]), C_BAD), marks={k: {"누수": f} for k, f in zip(y.index, y["fix"])}, panels=pan,
+                hl={c: [i for i, z in enumerate(st1) if z == k] for c, k in (("장바구니율", "장바구니"), ("담은 뒤 결제율", "결제"), ("구매 전환율", "전환")) if c in tbl},
+                fmt={"장바구니율": "p1", "장바구니율 기준": "p1", "담은 뒤 결제율": "p0", "결제율 기준": "p0", "구매 전환율": "p2", "전환율 기준": "p2", "광고 클릭 비중": "p0", "아이템위너": "p0"},
+                pdf=["새는 단계", "상품명", "할 일", "조회", *(["장바구니율", "담은 뒤 결제율"] if has else []), "구매 전환율", "전환율 기준", "놓친 매출/주(추정)"])
 
 
 def t4_streak(b: Bundle, ch: str) -> Result:
@@ -900,7 +1193,7 @@ def t4_streak(b: Bundle, ch: str) -> Result:
         return _fail("T4", QUESTIONS["T4"], "최근 3주 중 추정 주가 있어 연속 하락을 판정하지 않았습니다. 월 단위 대신 월~일 한 주씩 받은 비즈니스 인사이트를 올려 주세요.")
     d = d[d["계정"].isin(accts)]
     m = _meta(d)
-    w = d.groupby(["key", "주차순번"])[["방문자", "조회", "주문", "판매가매출"]].sum()
+    w = d.groupby(["key", "주차순번"])[["방문자", "조회", "주문", "판매가매출", "장바구니", "장바구니기준방문자", "광고클릭", "위너조회", "위너기준조회"]].sum()
     rows = []
     for k in d["key"].unique():
         a = m.loc[k, "계정"]
@@ -931,27 +1224,46 @@ def t4_streak(b: Bundle, ch: str) -> Result:
         n = max(sv if hv else 0, sc if hc else 0)
         v = "방문자·전환율" if hv and hc else "방문자" if hv else "전환율"
         why = " · ".join(q for q in (f"방문자 {sv}주 연속 {vis[sv]:,.0f} → {vis[0]:,.0f}" if hv else "", f"전환율 {sc}주 연속 {_pct(cv[sc], 2)} → {_pct(cv[0], 2)}" if hc else "") if q)
-        rows.append((k, m.loc[k, "상품명"], v, n, why, nb[0] - nb[n], nb[0], a, vis[::-1]))
+        g = lambda c, i, s=s: float(s[c].get(i, 0) or 0)      # noqa: E731
+        rt = lambda x, y, i: g(x, i) / g(y, i) if g(y, i) else np.nan      # noqa: E731
+        rows.append((k, m.loc[k, "상품명"], v, n, why, nb[0] - nb[n], nb[0], a, vis[::-1], vis[n], vis[0], cv[n], cv[0], rt("장바구니", "장바구니기준방문자", -n), rt("장바구니", "장바구니기준방문자", 0), g("광고클릭", -n), g("광고클릭", 0),
+                     rt("위너조회", "위너기준조회", -n), rt("위너조회", "위너기준조회", 0), nb[n], _ids(m.loc[k]), cv[::-1]))
     cau = _cau(bad, EST_NOTE if est else "", "2주 이상 연속으로 줄고 합계 15% 이상 빠진 상품만 표시합니다.")
     if not rows:
         return _none("T4", "2주 이상 연속으로 떨어진 상품이 없습니다.", cau)
     fix = {"방문자": "검색 순위·광고 노출·품절 확인", "전환율": "경쟁 가격·리뷰·쿠폰 종료 여부 확인", "방문자·전환율": "가장 먼저 점검: 품절·아이템위너·경쟁 상품 가격"}
-    t = pd.DataFrame(rows, columns=["key", "상품명", "떨어진 지표", "연속(주)", "근거", "매출 변화/주", "이번 주 매출", "계정", "방문자 추세"]).sort_values("매출 변화/주")
-    t["할 일"] = t["떨어진 지표"].map(fix)
-    v = t.head(8)
-    fig = go.Figure()
-    pal = [C_BAD, C_WARN, C_MAIN, C_GOOD, "#7F77DD", C_MID, "#D4537E", "#639922"]
-    for i, (_, q) in enumerate(v.iterrows()):
-        z = q["방문자 추세"]
-        fig.add_scatter(x=[f"{len(z) - 1 - j}주 전" if j < len(z) - 1 else "기준 주" for j in range(len(z))], y=[a / z[0] * 100 if z[0] else None for a in z], mode="lines+markers",
-                        name=_short(q["상품명"], 16), line=dict(color=pal[i], width=2.5), hovertemplate=q["상품명"] + "<br>%{x} %{y:.0f}<extra></extra>")
-    _layout(fig, 420, showlegend=True, yaxis=dict(title="방문자 (첫 주 = 100)"), legend=dict(orientation="h", y=-0.15, yanchor="top", x=0))
-    out = t.drop(columns=["key"]).reset_index(drop=True)
-    out["방문자 추세"] = out["방문자 추세"].map(lambda z: " → ".join(f"{a:,.0f}" for a in z))
-    return _res("T4", "연속 하락 상품", fig, out[["떨어진 지표", "상품명", "연속(주)", "근거", "매출 변화/주", "이번 주 매출", "할 일", "방문자 추세", "계정"]],
+    t = pd.DataFrame(rows, columns=["key", "상품명", "떨어진 지표", "연속(주)", "근거", "매출 변화/주", "이번 주 매출", "계정", "방문자 추세", "v0", "v1", "c0", "c1", "k0", "k1", "a0", "a1", "w0", "w1", "nb0", "ID", "cvs"]).sort_values("매출 변화/주")
+
+    def todo(q):
+        out = []
+        if pd.notna(q["w1"]) and pd.notna(q["w0"]) and q["w1"] <= q["w0"] - 0.05:
+            out.append(f"아이템위너 {q['w0']:.0%} → {q['w1']:.0%}: 가격부터 확인")
+        if "방문자" in q["떨어진 지표"] and q["a0"] >= 10 and q["a1"] <= q["a0"] * 0.7:
+            out.append(f"광고 클릭 {q['a0']:,.0f} → {q['a1']:,.0f}: 예산 소진·목표 ROAS 확인")
+        return " · ".join(out) or fix[q["떨어진 지표"]]
+    t["할 일"] = t.apply(todo, axis=1)
+    v = t.head(12)
+    has = t["k1"].notna().any()
+    cols = [panel_col("방문자", v["v1"], [f"{a:,.0f} → {c:,.0f}" for a, c in zip(v["v0"], v["v1"])], [C_BAD if "방문자" in z else C_LIGHT for z in v["떨어진 지표"]], v["v0"])]
+    if has:
+        cols.append(panel_col("장바구니율", v["k1"], [f"{_pct(a)} → {_pct(c)}" for a, c in zip(v["k0"], v["k1"])], C_LIGHT, v["k0"]))
+    cols += [panel_col("구매 전환율", v["c1"], [f"{_pct(a)} → {_pct(c)}" for a, c in zip(v["c0"], v["c1"])], [C_BAD if "전환율" in z else C_LIGHT for z in v["떨어진 지표"]], v["c0"]),
+             panel_col("광고 클릭", v["a1"], [f"{a:,.0f} → {c:,.0f}" for a, c in zip(v["a0"], v["a1"])], C_LIGHT, v["a0"]),
+             panel_col("매출 변화/주", v["매출 변화/주"], [_w(z) for z in v["매출 변화/주"]], [C_BAD if z < 0 else C_GOOD for z in v["매출 변화/주"]])]
+    pan = Panels([f"{_short(z, 20)} · {q}주째" for z, q in zip(v["상품명"], v["연속(주)"])], cols, [f"<b>{a}</b><br>{c}" for a, c in zip(v["상품명"], v["근거"])], "막대 = 기준 주, 세로선 = 떨어지기 시작하기 전 주. 빨강 = 연속으로 떨어진 지표.")
+    out = {"떨어진 지표": t["떨어진 지표"], "상품명": t["상품명"], "할 일": t["할 일"], "연속(주)": t["연속(주)"], "매출 변화/주": t["매출 변화/주"], "매출(하락 전 주)": t["nb0"], "매출(기준 주)": t["이번 주 매출"], "방문자(하락 전 주)": t["v0"], "방문자(기준 주)": t["v1"]}
+    if has:
+        out |= {"장바구니율(하락 전 주)": t["k0"], "장바구니율(기준 주)": t["k1"]}
+    out |= {"전환율(하락 전 주)": t["c0"], "전환율(기준 주)": t["c1"], "광고 클릭(하락 전 주)": t["a0"], "광고 클릭(기준 주)": t["a1"]}
+    if t["w1"].notna().any():
+        out |= {"위너(하락 전 주)": t["w0"], "위너(기준 주)": t["w1"]}
+    out = pd.DataFrame(out | {"방문자 추세": t["방문자 추세"].map(lambda z: " → ".join(f"{a:,.0f}" for a in z)), "전환율 추세": t["cvs"].map(lambda z: " → ".join(_pct(a) for a in z)), "계정": t["계정"], "ID": t["ID"]}).reset_index(drop=True)
+    return _res("T4", "연속 하락 상품", None, out,
                 [f"2주 이상 연속 하락 {len(t)}개, 매출 변화 합계 주 {_w(t['매출 변화/주'].sum())}", f"가장 급한 상품: {_n(t.iloc[0]['상품명'])} — {t.iloc[0]['근거']}"],
                 [f"{_n(q['상품명'])}: {q['할 일']}" for _, q in t.head(3).iterrows()], cau,
-                bars=([_short(z, 18) for z in v["상품명"]], list(v["매출 변화/주"]), C_BAD), marks={k: {"연속하락": n} for k, n in zip(t["key"], t["연속(주)"])})
+                bars=([_short(z, 18) for z in v["상품명"]], list(v["매출 변화/주"]), C_BAD), marks={k: {"연속하락": n} for k, n in zip(t["key"], t["연속(주)"])}, panels=pan,
+                fmt={"장바구니율(하락 전 주)": "p1", "장바구니율(기준 주)": "p1", "전환율(하락 전 주)": "p2", "전환율(기준 주)": "p2", "위너(하락 전 주)": "p0", "위너(기준 주)": "p0"},
+                pdf=["떨어진 지표", "상품명", "할 일", "연속(주)", "방문자(하락 전 주)", "방문자(기준 주)", "매출 변화/주"])
 
 
 def t5_action(b: Bundle, ch: str) -> Result:
@@ -980,31 +1292,65 @@ def t5_action(b: Bundle, ch: str) -> Result:
             "관찰 중": "7일이 지난 뒤 판단", "비교 불가": "조치 전 판매가 없어 비교할 수 없음"}
     o = {k: i for i, k in enumerate(todo)}
     d = d.sort_values(["v", "net"], key=lambda s: s.map(o) if s.name == "v" else -s.fillna(-9))
-    tbl = pd.DataFrame({"판정": d["v"], "상품명": d["상품명"], "조치": d["유형"].fillna("") + d["변경 후"].fillna("").map(lambda z: f": {z}" if z else ""), "시작일": d["시작일"].astype(str),
-                        "매출 변화": d["r"].map(lambda z: _pct(z, 0)), "같은 기간 다른 상품": d["c"].map(lambda z: _pct(z, 0)), "순효과": d["net"].map(lambda z: _pct(z, 0)),
-                        "이익 변화/일": d["dp"], "후 일수": d["후 일수"], "겹친 조치": d["겹친 조치"], "할 일": d["v"].map(todo), "계정": d["계정"].fillna("")}).reset_index(drop=True)
+    has = d["후 일수"].fillna(0) > 0
+    pc = lambda c: (d[c] / 100).where(has) if c.startswith("후") else d[c] / 100      # noqa: E731
+    tbl = pd.DataFrame({"판정": d["v"], "상품명": d["상품명"], "조치": d["유형"].fillna("") + d["변경 후"].fillna("").map(lambda z: f": {z}" if z else ""), "할 일": d["v"].map(todo), "시작일": d["시작일"].astype(str), "후 일수": d["후 일수"],
+                        "순효과": d["net"], "매출 변화": d["r"], "같은 기간 다른 상품": d["c"], "이익 변화/일": d["dp"], "매출/일(전)": d["전 매출/일"], "매출/일(후)": d["후 매출/일"], "광고 후 이익/일(전)": d["전 광고후이익/일"], "광고 후 이익/일(후)": d["후 광고후이익/일"],
+                        "방문자/일(전)": d["전 방문자/일"], "방문자/일(후)": d["후 방문자/일"], "전환율(전)": pc("전 전환율(%)"), "전환율(후)": pc("후 전환율(%)"), "광고비/일(전)": d["전 광고비/일"], "광고비/일(후)": d["후 광고비/일"],
+                        "겹친 조치": d["겹친 조치"], "계정": d["계정"].fillna(""), "ID": [_ids(q) for _, q in d.iterrows()]}).reset_index(drop=True)
     v = d[d["net"].notna() & (d["후 일수"] >= 7)].head(12)
-    fig = _hbar([f"{_short(a, 14)} · {t}" for a, t in zip(v["상품명"], v["유형"].fillna(""))], v["net"] * 100, [C_GOOD if z >= 0.15 else C_BAD if z <= -0.15 else C_LIGHT for z in v["net"]],
-                [f"{z * 100:+.0f}% · {k}" for z, k in zip(v["net"], v["v"])], [f"{a}<br>매출 {_pct(r, 0)} · 다른 상품 {_pct(c, 0)}" for a, r, c in zip(v["상품명"], v["r"], v["c"])],
-                "순효과(%, 다른 상품 흐름을 뺀 매출 변화)") if len(v) else None
+    pan = Panels([f"{_short(a, 16)} · {t}" for a, t in zip(v["상품명"], v["유형"].fillna(""))],
+                 [panel_col("매출 변화", v["r"], [fmt_value(z, "s0") for z in v["r"]], C_LIGHT, v["c"]),
+                  panel_col("순효과", v["net"], [f"{z:+.0%} · {k}" for z, k in zip(v["net"], v["v"])], [C_GOOD if z >= 0.15 else C_BAD if z <= -0.15 else C_LIGHT for z in v["net"]]),
+                  panel_col("광고 후 이익 변화/일", v["dp"], [_w(z) for z in v["dp"]], [C_GOOD if z >= 0 else C_BAD for z in v["dp"].fillna(0)]),
+                  panel_col("방문자/일", v["후 방문자/일"], [f"{a:,.0f} → {c:,.0f}" if pd.notna(a) and pd.notna(c) else "-" for a, c in zip(v["전 방문자/일"], v["후 방문자/일"])], C_LIGHT, v["전 방문자/일"])],
+                 [f"<b>{a}</b><br>매출 {_pct(r, 0)} · 다른 상품 {_pct(c, 0)}" for a, r, c in zip(v["상품명"], v["r"], v["c"])], "매출 변화의 세로선 = 같은 기간 조치 없는 다른 상품의 변화, 방문자의 세로선 = 조치 전.") if len(v) else None
     cnt = d["v"].value_counts()
     good, badv = d[d["v"] == "유지·확대"], d[d["v"] == "되돌리기 검토"]
     act = [f"{_n(a)} '{t}': {todo['유지·확대']}" for a, t in zip(good["상품명"].head(2), good["유형"])] + [f"{_n(a)} '{t}': {todo['되돌리기 검토']}" for a, t in zip(badv["상품명"].head(2), badv["유형"])]
     ov = int((d["겹친 조치"].fillna(0) > 0).sum())
-    return _res("T5", "조치 전후 효과", fig, tbl, [f"조치 {len(d)}건: " + " · ".join(f"{k} {cnt[k]}" for k in todo if cnt.get(k))], act,
+    return _res("T5", "조치 전후 효과", None, tbl, [f"조치 {len(d)}건: " + " · ".join(f"{k} {cnt[k]}" for k in todo if cnt.get(k))], act,
                 " ".join(q for q in ("순효과 = 조치 상품의 매출 변화에서 같은 계정의 조치 없는 상품 흐름을 뺀 값입니다. 인과를 증명하는 실험은 아닙니다.",
                                      f"다른 조치와 기간이 겹친 {ov}건은 어느 조치의 효과인지 나눌 수 없습니다." if ov else "", "계정 전체 기준이라 채널 선택과 상관없이 보여 줍니다.") if q),
-                bars=([_short(a, 18) for a in v["상품명"]], list(v["net"] * 100), C_GOOD) if len(v) else None)
+                bars=([_short(a, 18) for a in v["상품명"]], list(v["net"] * 100), C_GOOD) if len(v) else None, panels=pan,
+                fmt={"순효과": "s0", "매출 변화": "s0", "같은 기간 다른 상품": "s0", "전환율(전)": "p2", "전환율(후)": "p2"}, pdf=["판정", "상품명", "조치", "할 일", "시작일", "순효과", "이익 변화/일"])
 
 
 # ---------- 광고 점검 ----------
+def fair_profit(d: pd.DataFrame) -> pd.DataFrame:
+    """광고 이익의 한쪽 쏠림을 바로잡는다.
+
+    운영 성과 관리는 전환이 없는 줄의 광고비는 손해로 넣고, 전환이 있어도 원가·매출을 모르는 줄은 손익에서 뺀다(손익미확인광고비).
+    그대로 쓰면 원가가 덜 연결된 상품은 잘 팔려도 손해로 보인다. 그래서 그런 상품은
+      - 공헌이익률을 알면: 전환매출 × 공헌이익률 − 광고비로 다시 계산
+      - 모르면: 광고 이익을 빈칸으로 두고 '원가·매출 없음'으로 분류한다."""
+    d = d.copy()
+    cv, sp, p, be = d["전환매출"].fillna(0), d["광고비"].fillna(0), d["광고이익"], d["손익분기ROAS(%)"]
+    if "손익미확인광고비" in d:
+        gap = (d["손익미확인광고비"].fillna(0) > 0) & (cv > 0)
+    else:       # 키워드 표에는 손익미확인광고비가 없다 → 손익분기와 어긋나는 줄만
+        gap = (cv > 0) & (p < 0) & (be.isna() | (d["ROAS(%)"] >= be))
+    m = d["공헌이익률(%)"] / 100 if "공헌이익률(%)" in d else 100 / be.where(be > 0)
+    d["보정"] = np.where(gap, np.where(m.notna(), "다시 계산", "손익 모름"), "")
+    d["광고이익"] = p.where(~gap, cv * m - sp)
+    if "원인" in d:
+        ok = gap & (d["광고이익"] >= 0)
+        no = gap & m.isna()
+        d.loc[ok, "원인"], d.loc[no, "원인"] = "정상", "원가·매출 없음"
+        d.loc[ok, "원인설명"] = "ROAS가 손익분기보다 높습니다."
+        d.loc[no, "원인설명"] = "전환매출은 있지만 이 상품의 원가·매출이 연결되지 않아 광고 손익을 판단할 수 없습니다."
+    if "손익미확인광고비" in d:
+        d["손익미확인광고비"] = np.where(gap, np.where(m.notna(), 0, sp), d["손익미확인광고비"].fillna(0))
+    return d
+
+
 def _ads(b: Bundle, ch: str, sheet: str, key: str):
     n = int(pd.to_numeric(b.sheets["A_상품"]["주수"], errors="coerce").max()) if len(b.sheets["A_상품"]) else _recent(b)
     d = _pick(b, sheet, ch)
     ok, bad, _ = coverage(b, ch, "ad", -(n - 1))
     if d.empty and sheet != "A_키워드":
         return d, _short_data(key, bad, "ad"), bad, n
-    return d, None, bad, n
+    return (d if d.empty else fair_profit(d)), None, bad, n
 
 
 def _lag(b: Bundle, ch: str, bad: list[str]) -> str:
@@ -1020,7 +1366,7 @@ def _lag(b: Bundle, ch: str, bad: list[str]) -> str:
 def _prescribe(q) -> str:
     be, cpc = q["손익분기ROAS(%)"], q["최대허용CPC"]
     be_t = f"목표 ROAS를 {math.ceil(be * 1.1 / 10) * 10:,.0f}% 이상으로" if pd.notna(be) else "목표 ROAS를 손익분기 위로"
-    return {"CPC 과다": f"{be_t} 올려 클릭 단가 낮추기" + (f" (지금 {q['CPC']:,.0f}원 → {cpc:,.0f}원 이하)" if pd.notna(cpc) and pd.notna(q["CPC"]) else "") + " · 손해 키워드 제외",
+    return {"CPC 과다": f"{be_t} 올려 클릭 단가 낮추기" + (f" (지금 {q['CPC']:,.0f}원 → {cpc:,.0f}원 이하)" if pd.notna(cpc) and pd.notna(q["CPC"]) and q["CPC"] > cpc else "") + " · 손해 키워드 제외",
             "전환율 낮음": "광고 증액 멈추고 상세페이지 상단·가격·리뷰 점검 · 전환 없는 키워드 제외",
             "주문당 결제액 낮음": "광고 옵션을 묶음 옵션으로 바꾸기",
             "마진 구조": "판매가·원가·쿠폰부터 조정 · 그전까지 광고비 축소",
@@ -1039,24 +1385,44 @@ def d1_cause(b: Bundle, ch: str) -> Result:
     y = d[(d["광고이익"] < 0) & ~d["원인"].isin(["정상", "판단 보류", "원가·매출 없음"])].sort_values("광고이익")
     hold, unk = d[d["원인"] == "판단 보류"], d[d["원인"] == "원가·매출 없음"]
     cau = " ".join(q for q in (_lag(b, ch, bad), f"클릭이 적은 {len(hold)}개는 판단을 미뤘습니다." if len(hold) else "",
-                               f"원가·매출이 없는 {len(unk)}개(광고비 {_man(unk['광고비'].sum())})는 손익을 알 수 없습니다." if len(unk) else "") if q)
+                               f"{int((d['보정'] == '다시 계산').sum())}개는 일부 주문의 원가가 비어 있어 전환매출 × 공헌이익률로 광고 이익을 다시 계산했습니다." if (d["보정"] == "다시 계산").any() else "") if q)
     prof = d["광고이익"].sum()
+    us, ds = unk["광고비"].sum(), d["광고비"].sum()
+    unk = unk.sort_values("광고비", ascending=False)
+    miss = f"손익을 모르는 상품 {len(unk)}개, 광고비 {_man(us)} (전체의 {us / ds:.0%}) — 원가·매출이 연결되지 않아 손해 판정에서 뺐습니다" if len(unk) and ds else ""
+    link = f"원가·매출부터 연결: {', '.join(_n(z) for z in unk['상품명'].head(3))} (연결해야 광고 손익이 나옵니다)" if len(unk) and us >= ds * 0.05 else ""
+    lost = pd.DataFrame({"상품명": unk["상품명"], "광고비": unk["광고비"], "클릭": unk["클릭"], "전환매출": unk["전환매출"], "ROAS(%)": unk["ROAS(%)"].round(0), "채널": unk["채널"], "계정": unk["계정"], "ID": [_ids(q) for _, q in unk.iterrows()]}).reset_index(drop=True)
+
+    def finish(r):
+        if len(lost):
+            r.sheets["D1_손익모름"] = lost
+            r.extra = ("광고 손익을 모르는 상품 — 원가·매출 연결 필요", lost)
+        return r
     if y.empty:
-        z = _none("D1", f"광고 손해로 판정된 상품이 없습니다. 최근 {n}주 광고 이익 {_man(prof)}.", cau)
+        z = _none("D1", f"광고 손해로 판정된 상품이 없습니다. 손익을 아는 상품의 최근 {n}주 광고 이익 {_man(prof)}.", cau)
         z.marks = marks
-        return z
-    tbl = pd.DataFrame({"원인": y["원인"], "상품명": y["상품명"], "광고 이익": y["광고이익"], "광고비": y["광고비"], "ROAS": y["ROAS(%)"].map(lambda v: "-" if pd.isna(v) else f"{v:,.0f}%"),
-                        "손익분기": y["손익분기ROAS(%)"].map(lambda v: "-" if pd.isna(v) else f"{v:,.0f}%"), "할 일": y["fix"], "설명": y["원인설명"], "계정": y["계정"],
-                        "ID": [_ids(q) for _, q in y.iterrows()]}).reset_index(drop=True)
+        z.summary += [miss] if miss else []
+        z.actions += [link] if link else []
+        return finish(z)
+    tbl = pd.DataFrame({"원인": y["원인"], "상품명": y["상품명"], "할 일": y["fix"], "광고 이익": y["광고이익"], "광고비": y["광고비"], "ROAS": y["ROAS(%)"], "손익분기 ROAS": y["손익분기ROAS(%)"], "노출": y["노출"], "클릭": y["클릭"], "클릭률": y["CTR(%)"],
+                        "CPC": y["CPC"], "최대 허용 CPC": y["최대허용CPC"], "주문": y["주문"], "광고 전환율": y["전환율(%)"], "주문당 전환매출": y["주문당전환매출"], "전환매출": y["전환매출"], "공헌이익률": y["공헌이익률(%)"], "비검색 광고비 비중": y["비검색비중(%)"],
+                        "설명": y["원인설명"], "계정": y["계정"], "ID": [_ids(q) for _, q in y.iterrows()]}).reset_index(drop=True)
     by = y.groupby("원인")["광고이익"].agg(["sum", "count"]).sort_values("sum")
     pal = {"CPC 과다": C_MAIN, "전환율 낮음": C_WARN, "마진 구조": C_BAD, "전환 없음": "#8a2d2d", "주문당 결제액 낮음": "#7F77DD", "비검색 지면 손실": C_MID}
     v = y.head(12)
-    fig = _hbar([_short(z, 18) for z in v["상품명"]], v["광고이익"], [pal.get(c, C_MID) for c in v["원인"]], [f"{_man(p)} · {c}" for p, c in zip(v["광고이익"], v["원인"])],
-                [f"{a}<br>{c}" for a, c in zip(v["상품명"], v["원인설명"])], f"광고 이익 (최근 {n}주, 원)")
-    return _res("D1", f"광고 손해 원인 (최근 {n}주)", fig, tbl,
-                [f"손해 상품 {len(y)}개, 손실 {_man(-y['광고이익'].sum())} (전체 광고 이익 {_man(prof)})", "원인별 손실: " + " · ".join(f"{k} {_man(-q['sum'])}({q['count']:.0f}개)" for k, q in by.head(4).iterrows())],
-                [f"{_n(a)}: {x}" for a, x in zip(y["상품명"].head(3), y["fix"])], cau,
-                bars=([_short(z, 18) for z in v["상품명"]], list(v["광고이익"]), C_BAD), marks=marks)
+    red = lambda *k: [C_BAD if c in k else C_LIGHT for c in v["원인"]]      # noqa: E731
+    pan = Panels([f"{_short(z, 18)} · {c}" for z, c in zip(v["상품명"], v["원인"])],
+                 [panel_col("광고비", v["광고비"], [_man(z) for z in v["광고비"]], C_LIGHT),
+                  panel_col("클릭 단가 → 허용 CPC", v["CPC"], [_vs(a, c, "", "원") for a, c in zip(v["CPC"], v["최대허용CPC"])], red("CPC 과다"), v["최대허용CPC"]),
+                  panel_col("광고 전환율", v["전환율(%)"], [fmt_value(z, "r1") for z in v["전환율(%)"]], red("전환율 낮음", "전환 없음")),
+                  panel_col("ROAS → 손익분기", v["ROAS(%)"], [_vs(a, c, "r0") for a, c in zip(v["ROAS(%)"], v["손익분기ROAS(%)"])], C_LIGHT, v["손익분기ROAS(%)"]),
+                  panel_col("광고 이익", v["광고이익"], [_man(z) for z in v["광고이익"]], [pal.get(c, C_MID) for c in v["원인"]])],
+                 [f"<b>{a}</b><br>{c}" for a, c in zip(v["상품명"], v["원인설명"])], "세로선 = 최대 허용 CPC · 손익분기 ROAS. ROAS 막대가 세로선에 못 미치면 팔수록 손해입니다. 빨강 = 손해를 만든 지표. '모름' = 원가가 연결되지 않아 손익분기를 계산할 수 없음.")
+    return finish(_res("D1", f"광고 손해 원인 (최근 {n}주)", None, tbl,
+                [f"손해 상품 {len(y)}개, 손실 {_man(-y['광고이익'].sum())} (손익을 아는 상품 전체 광고 이익 {_man(prof)})", "원인별 손실: " + " · ".join(f"{k} {_man(-q['sum'])}({q['count']:.0f}개)" for k, q in by.head(4).iterrows()), *([miss] if miss else [])],
+                [f"{_n(a)}: {x}" for a, x in zip(y["상품명"].head(3), y["fix"])] + ([link] if link else []), cau,
+                bars=([_short(z, 18) for z in v["상품명"]], list(v["광고이익"]), C_BAD), marks=marks, panels=pan,
+                fmt={"ROAS": "r0", "손익분기 ROAS": "r0", "클릭률": "r2", "광고 전환율": "r2", "공헌이익률": "r1", "비검색 광고비 비중": "r0"}, pdf=["원인", "상품명", "할 일", "광고비", "ROAS", "손익분기 ROAS", "광고 이익"]))
 
 
 def d2_shift(b: Bundle, ch: str, hold: set[str] | None = None) -> Result:
@@ -1083,27 +1449,32 @@ def d2_shift(b: Bundle, ch: str, hold: set[str] | None = None) -> Result:
         plan.append((g, amt, a["eff"].sum() + t["eff"].sum(), a, t))
         for z, k in ((a, "줄이기"), (t, "늘리기")):
             for _, q in z.iterrows():
-                rows.append((k, g, q["상품명"], (-1 if k == "줄이기" else 1) * q["mv"], q["광고비"] / n, q["ROAS(%)"], q["손익분기ROAS(%)"], q["광고이익"], q["eff"], _ids(q)))
+                rows.append((k, g, q["상품명"], (-1 if k == "줄이기" else 1) * q["mv"], q["광고비"] / n, q["ROAS(%)"], q["손익분기ROAS(%)"], q["광고이익"], q["eff"], q["클릭"], q["CPC"], q["전환율(%)"], _ids(q)))
     cau = " ".join(q for q in (_lag(b, ch, bad), f"가정: 손해 상품 광고비의 최대 {SHIFT:.0%}를 빼서 여유 상품에 최대 {MAX_UP:.0%}까지 더하고, 늘린 광고비 효율은 지금의 절반으로 봤습니다. "
                                "한 번에 옮기지 말고 1주 단위로 나눠 확인하세요. 계정끼리, 로켓배송과 윙·그로스끼리는 섞지 않습니다.",
                                f"최근 늘린 광고비가 이익이 안 됐거나, 유입에 비해 안 팔리거나, 정리 대상인 {len(held)}개는 받을 상품에서 뺐습니다." if len(held) else "") if q)
     if not rows:
         why = "받을 상품(ROAS가 손익분기의 1.5배 이상)이 없습니다. 옮기기보다 줄이는 것이 먼저입니다." if len(give) else "클릭 30회 이상인 손해 상품이 없어 옮길 예산이 없습니다."
         return _none("D2", why, cau)
-    t = pd.DataFrame(rows, columns=["방향", "묶음", "상품명", "주 광고비 조정", "지금 주 광고비", "ROAS", "손익분기", f"광고 이익({n}주)", "예상 효과/주", "ID"])
+    t = pd.DataFrame(rows, columns=["방향", "묶음", "상품명", "주 광고비 조정", "지금 주 광고비", "ROAS", "손익분기", f"광고 이익({n}주)", "예상 효과/주", "클릭", "CPC", "광고 전환율", "ID"])
+    t.insert(5, "조정 후 주 광고비", t["지금 주 광고비"] + t["주 광고비 조정"])
+    t.insert(6, "조정 폭", _safe(t["주 광고비 조정"], t["지금 주 광고비"]))
     t = t[t["주 광고비 조정"].abs() >= 500]
     v = pd.concat([t[t["방향"] == "줄이기"].sort_values("주 광고비 조정").head(7), t[t["방향"] == "늘리기"].sort_values("주 광고비 조정", ascending=False).head(7)])
-    fig = _hbar([_short(z, 18) for z in v["상품명"]], v["주 광고비 조정"], [C_BAD if k == "줄이기" else C_GOOD for k in v["방향"]],
-                [f"{_w(a)}/주 · ROAS {r:,.0f}%" for a, r in zip(v["주 광고비 조정"], v["ROAS"])], [f"{a}<br>손익분기 {q:,.0f}%" if pd.notna(q) else a for a, q in zip(v["상품명"], v["손익분기"])], "주 광고비 조정(원)")
+    vc = [C_BAD if k == "줄이기" else C_GOOD for k in v["방향"]]
+    pan = Panels([f"{_short(z, 18)} · {k}" for z, k in zip(v["상품명"], v["방향"])],
+                 [panel_col("주 광고비 (세로선 = 지금)", v["조정 후 주 광고비"], [f"{_man(p)} → {_man(q)}" for p, q in zip(v["지금 주 광고비"], v["조정 후 주 광고비"])], C_LIGHT, v["지금 주 광고비"]),
+                  panel_col("조정액/주", v["주 광고비 조정"], [_w(z) for z in v["주 광고비 조정"]], vc),
+                  panel_col("ROAS → 손익분기", v["ROAS"], [_vs(a, c, "r0") for a, c in zip(v["ROAS"], v["손익분기"])], C_LIGHT, v["손익분기"]),
+                  panel_col("예상 효과/주", v["예상 효과/주"], [f"+{_man(z)}" for z in v["예상 효과/주"]], C_GOOD)],
+                 [f"<b>{z}</b><br>{g}" for z, g in zip(v["상품명"], v["묶음"])], "빨강 = 줄이기, 초록 = 늘리기. ROAS의 세로선 = 손익분기. 한 번에 옮기지 말고 1주 단위로 나눠 확인하세요.")
     act = []
     for g, amt, eff, a, z in plan:
         act.append(f"{g}: 주 {_man(amt)}을 '{_n(a.iloc[0]['상품명'])}' 등 {len(a)}개에서 '{_n(z.iloc[0]['상품명'])}' 등 {len(z)}개로 (예상 주 +{_man(eff)})")
-    out = t.copy()
-    for c in ("ROAS", "손익분기"):
-        out[c] = out[c].map(lambda q: "-" if pd.isna(q) else f"{q:,.0f}%")
-    return _res("D2", "예산 재배분안", fig, out.reset_index(drop=True), [f"총 광고비는 그대로 두고 주 {_man(sum(p[1] for p in plan))}을 옮기면 이익 주 +{_man(sum(p[2] for p in plan))} (추정)",
+    return _res("D2", "예산 재배분안", None, t.reset_index(drop=True), [f"총 광고비는 그대로 두고 주 {_man(sum(p[1] for p in plan))}을 옮기면 이익 주 +{_man(sum(p[2] for p in plan))} (추정)",
                                                    f"줄일 상품 {len(give)}개 · 늘릴 여유가 있는 상품 {len(take)}개"], act[:3], cau,
                 bars=([_short(z, 18) for z in v["상품명"]], list(v["주 광고비 조정"]), C_MAIN),
+                panels=pan, fmt={"조정 폭": "s0", "ROAS": "r0", "손익분기": "r0", "광고 전환율": "r2"}, pdf=["방향", "상품명", "지금 주 광고비", "조정 후 주 광고비", "ROAS", "손익분기", "예상 효과/주"],
                 marks={**{k: {"예산": "늘리기"} for k in take["key"]}, **{k: {"예산": "줄이기"} for k in give["key"]}})
 
 
@@ -1131,17 +1502,23 @@ def d3_keyword(b: Bundle, ch: str) -> Result:
     if c.empty:
         return _none("D3", "제외 후보 키워드가 없습니다.", cau)
     tot = pd.to_numeric(b.info.get("키워드 전체 광고비"), errors="coerce")
-    tbl = pd.DataFrame({"키워드": c["키워드"], "캠페인": c["캠페인"], "이유": c["v"], "광고비": c["광고비"], "클릭": c["클릭"], "전환매출": c["전환매출"], "광고 이익": c["광고이익"], "계정": c["계정"]}).reset_index(drop=True)
+    tbl = pd.DataFrame({"이유": c["v"], "키워드": c["키워드"], "캠페인": c["캠페인"], "광고비": c["광고비"], "주 절약": c["광고비"] / n, "클릭": c["클릭"], "CPC": c["CPC"], "주문": c["주문"], "광고 전환율": _safe(c["주문"], c["클릭"]), "전환매출": c["전환매출"],
+                        "ROAS": c["ROAS(%)"], "손익분기 ROAS": c["손익분기ROAS(%)"], "광고 이익": c["광고이익"], "같은 키워드 캠페인 수": c["중복캠페인수"], "계정": c["계정"]}).reset_index(drop=True)
     v = c.head(12)
-    fig = _hbar([f"{str(k)[:14]} · {str(q)[:10]}" for k, q in zip(v["키워드"], v["캠페인"])], v["광고비"], [C_BAD if z == "전환 0" else C_WARN for z in v["v"]],
-                [f"{_man(s)} · 클릭 {k:,.0f} · {z}" for s, k, z in zip(v["광고비"], v["클릭"], v["v"])], [f"{k}<br>{q}" for k, q in zip(v["키워드"], v["캠페인"])], f"광고비 (최근 {n}주, 원)", None)
+    pan = Panels([f"{str(k)[:16]} · {str(q)[:12]}" for k, q in zip(v["키워드"], v["캠페인"])],
+                 [panel_col("광고비", v["광고비"], [_man(z) for z in v["광고비"]], [C_BAD if z == "전환 0" else C_WARN for z in v["v"]]),
+                  panel_col("클릭", v["클릭"], [f"{z:,.0f}" for z in v["클릭"]], C_LIGHT), panel_col("클릭 단가", v["CPC"], [f"{z:,.0f}원" for z in v["CPC"]], C_LIGHT),
+                  panel_col("주문", v["주문"], [f"{z:,.0f}건" for z in v["주문"]], C_LIGHT),
+                  panel_col("ROAS → 손익분기", v["ROAS(%)"], [_vs(a, c, "r0") for a, c in zip(v["ROAS(%)"], v["손익분기ROAS(%)"])], C_LIGHT, v["손익분기ROAS(%)"])],
+                 [f"<b>{k}</b><br>{q}<br>{z}" for k, q, z in zip(v["키워드"], v["캠페인"], v["v"])], "ROAS의 세로선 = 손익분기. 빨강 = 전환 0, 주황 = ROAS가 손익분기의 절반 이하.")
     sm = [f"제외 후보 {len(c)}개, 최근 {n}주 광고비 {_man(c['광고비'].sum())}" + (f" (전체의 {c['광고비'].sum() / tot * 100:.0f}%)" if pd.notna(tot) and tot > 0 and ch == "전체" else "") + f" → 주 {_man(c['광고비'].sum() / n)} 절약"]
     if len(dup):
         sm.append(f"캠페인끼리 겹쳐 손해 나는 키워드 {len(dup)}개 (예: '{dup.iloc[0]['키워드']}')")
     act = [f"'{q}' 캠페인에 제외 키워드 등록: " + ", ".join(x["키워드"].astype(str).head(5)) for q, x in sorted(c.groupby("캠페인"), key=lambda z: -z[1]["광고비"].sum())[:2]]
     if len(dup):
         act.append(f"'{dup.iloc[0]['키워드']}'는 '{dup.iloc[0]['남길 캠페인']}'에만 남기고 나머지에서 제외")
-    r = _res("D3", "제외 후보 키워드", fig, tbl, sm, act, cau, bars=([str(k)[:18] for k in v["키워드"]], list(v["광고비"]), C_BAD))
+    r = _res("D3", "제외 후보 키워드", None, tbl, sm, act, cau, bars=([str(k)[:18] for k in v["키워드"]], list(v["광고비"]), C_BAD), panels=pan,
+             fmt={"광고 전환율": "p1", "ROAS": "r0", "손익분기 ROAS": "r0"}, pdf=["이유", "키워드", "캠페인", "광고비", "클릭", "주문", "ROAS"])
     if len(dup):
         r.sheets["D3_겹치는키워드"] = dup.reset_index(drop=True)
         r.extra = ("캠페인끼리 겹치는 키워드 — ROAS가 가장 높은 캠페인에만 남기기", dup.reset_index(drop=True))
@@ -1155,16 +1532,20 @@ def d4_reduce(b: Bundle, ch: str) -> Result:
     have = d[d["광고없이유지(%)"].notna()]
     if have.empty:
         return _short_data("D4", ["광고 기간의 비즈니스 인사이트 매출이 없어 자연 매출 비중을 계산하지 못했습니다"], "traffic")
-    y = have[have["감액후보"].astype(str) == "Y"].copy()
+    y = have[have["감액후보"].astype(str) == "Y"]
+    skip = y["광고이익"].isna() | ((y["광고이익"] > 0) & (y["ROAS(%)"] >= y["손익분기ROAS(%)"] * 1.2))      # 손익을 모르거나, 다시 계산하니 이익이 나는 상품
+    nskip, y = int(skip.sum()), y[~skip].copy()
     part = have[have["인사이트포함(%)"].fillna(0) < 99]
     cau = " ".join(q for q in (_lag(b, ch, bad), "후보 조건: 클릭 30회 이상, 매출의 60% 이상이 이 상품 광고 없이 나고, 다른 상품으로 넘어가는 매출이 30%보다 적고, 광고 이익이 없거나 손익분기 근처.",
                                f"인사이트가 광고 기간을 다 덮지 못한 상품 {len(part)}개는 자연 비중이 실제보다 낮게 나올 수 있습니다." if len(part) else "") if q)
+    cau += f" 손익을 모르거나 다시 계산하니 이익이 나는 {nskip}개는 뺐습니다." if nskip else ""
     if y.empty:
         return _none("D4", "줄여도 매출이 유지될 만한 상품이 없습니다. 지금 광고비는 매출에 필요한 비용으로 보입니다.", cau)
     y["save"], y["risk"] = y["광고비"] * SHIFT / n, y["직접전환매출"].fillna(0) * SHIFT / n
     y = y.sort_values("save", ascending=False)
-    tbl = pd.DataFrame({"상품명": y["상품명"], "광고 없이 유지": y["광고없이유지(%)"].map(lambda z: f"{z:.0f}%"), "자연": y["자연비중(%)"].map(lambda z: f"{z:.0f}%"), "다른 상품 광고에서 유입": y["유입비중(%)"].map(lambda z: f"{z:.0f}%"),
-                        "다른 상품으로 유출": y["유출비중(%)"].map(lambda z: f"{z:.0f}%"), f"광고비({n}주)": y["광고비"], "광고 이익": y["광고이익"], "30% 감액 시 절약/주": y["save"], "빠질 수 있는 매출/주": y["risk"],
+    y["net"] = y["save"] - y["risk"] * y["공헌이익률(%)"] / 100
+    tbl = pd.DataFrame({"상품명": y["상품명"], "30% 감액 시 절약/주": y["save"], "빠질 수 있는 매출/주": y["risk"], "다 빠져도 남는 이익/주": y["net"], "광고 없이 유지": y["광고없이유지(%)"], "이 상품 광고 매출": y["직접비중(%)"], "자연 매출": y["자연비중(%)"],
+                        "다른 상품 광고에서 유입": y["유입비중(%)"], "다른 상품으로 유출": y["유출비중(%)"], f"광고비({n}주)": y["광고비"], "클릭": y["클릭"], "ROAS": y["ROAS(%)"], "손익분기 ROAS": y["손익분기ROAS(%)"], "광고 이익": y["광고이익"], "인사이트 포함": y["인사이트포함(%)"],
                         "계정": y["계정"], "ID": [_ids(q) for _, q in y.iterrows()]}).reset_index(drop=True)
     v = y.head(10)
     lab = [_short(z, 18) for z in v["상품명"]]
@@ -1176,7 +1557,9 @@ def d4_reduce(b: Bundle, ch: str) -> Result:
     return _res("D4", "감액 테스트 후보", fig, tbl, [f"후보 {len(y)}개. 광고비 30%를 줄이면 주 {_man(y['save'].sum())} 절약, 최대 {_man(y['risk'].sum())} 매출이 빠질 수 있습니다",
                                              f"1순위 {_n(y.iloc[0]['상품명'])}: 매출의 {y.iloc[0]['광고없이유지(%)']:.0f}%가 이 광고 없이 발생"],
                 [f"{_n(a)}: 2주간 광고비 30% 감액 → 주문 수가 10% 넘게 줄면 원복" for a in y["상품명"].head(3)] + ["조치 일지에 시작일을 적어 두면 다음 파일에서 T5로 효과를 확인할 수 있습니다"], cau,
-                bars=(lab, list(v["save"]), C_MAIN), marks={k: {"감액후보": True} for k in y["key"]})
+                bars=(lab, list(v["save"]), C_MAIN), marks={k: {"감액후보": True} for k in y["key"]},
+                fmt={c: "r0" for c in ("광고 없이 유지", "이 상품 광고 매출", "자연 매출", "다른 상품 광고에서 유입", "다른 상품으로 유출", "ROAS", "손익분기 ROAS", "인사이트 포함")},
+                pdf=["상품명", "광고 없이 유지", "ROAS", "손익분기 ROAS", "30% 감액 시 절약/주", "빠질 수 있는 매출/주", "다 빠져도 남는 이익/주"])
 
 
 def d5_campaign(b: Bundle, ch: str) -> Result:
@@ -1197,11 +1580,16 @@ def d5_campaign(b: Bundle, ch: str) -> Result:
     if x.empty:
         return _none("D5", "캠페인에서 빼거나 단독으로 나눌 상품이 없습니다.", cau)
     todo = {"빼기": "캠페인에서 이 상품 제외 (또는 목표 ROAS가 높은 별도 캠페인으로)", "단독 분리": "단독 캠페인으로 분리해 예산과 데이터를 모으기"}
-    tbl = pd.DataFrame({"판정": x["v"], "캠페인": x["캠페인"], "상품명": x["상품명"], "광고비": x["광고비"], "캠페인 내 비중": x["sh"].map(lambda z: _pct(z, 0)), "ROAS": x["ROAS(%)"].map(lambda z: "-" if pd.isna(z) else f"{z:,.0f}%"),
-                        "손익분기": x["손익분기ROAS(%)"].map(lambda z: "-" if pd.isna(z) else f"{z:,.0f}%"), "광고 이익": x["광고이익"], "할 일": x["v"].map(todo), "계정": x["계정"], "ID": [_ids(q) for _, q in x.iterrows()]}).reset_index(drop=True)
+    tbl = pd.DataFrame({"판정": x["v"], "캠페인": x["캠페인"], "상품명": x["상품명"], "할 일": x["v"].map(todo), "광고 이익": x["광고이익"], "캠페인 전체 이익": x["cp"], "빼면 캠페인 이익": (x["cp"] - x["광고이익"]).where(x["v"] == "빼기"), "광고비": x["광고비"], "캠페인 내 비중": x["sh"],
+                        "캠페인 상품 수": x["cn"], "클릭": x["클릭"], "CPC": _safe(x["광고비"], x["클릭"]), "전환매출": x["전환매출"], "ROAS": x["ROAS(%)"], "손익분기 ROAS": x["손익분기ROAS(%)"], "계정": x["계정"], "ID": [_ids(q) for _, q in x.iterrows()]}).reset_index(drop=True)
     v = pd.concat([out.sort_values("광고이익").head(9), sep.sort_values("광고이익", ascending=False).head(4)])
-    fig = _hbar([f"{_short(a, 14)} · {str(c)[:12]}" for a, c in zip(v["상품명"], v["캠페인"])], v["광고이익"], [C_BAD if k == "빼기" else C_GOOD for k in v["v"]],
-                [f"{_man(p)} · {k}" for p, k in zip(v["광고이익"], v["v"])], [f"{a}<br>{c}<br>광고비 {_man(s)}" for a, c, s in zip(v["상품명"], v["캠페인"], v["광고비"])], f"캠페인 안 광고 이익 (최근 {n}주, 원)")
+    vc = [C_BAD if k == "빼기" else C_GOOD for k in v["v"]]
+    pan = Panels([f"{_short(a, 16)} · {str(c)[:12]}" for a, c in zip(v["상품명"], v["캠페인"])],
+                 [panel_col("광고비 (비중)", v["광고비"], [f"{_man(p)} ({_pct(q, 0)})" for p, q in zip(v["광고비"], v["sh"])], C_LIGHT),
+                  panel_col("ROAS → 손익분기", v["ROAS(%)"], [_vs(a, c, "r0") for a, c in zip(v["ROAS(%)"], v["손익분기ROAS(%)"])], C_LIGHT, v["손익분기ROAS(%)"]),
+                  panel_col("이 상품 광고 이익", v["광고이익"], [f"{_man(p)} · {k}" for p, k in zip(v["광고이익"], v["v"])], vc),
+                  panel_col("캠페인 전체 이익", v["cp"], [_man(z) for z in v["cp"]], C_LIGHT)],
+                 [f"<b>{a}</b><br>{c}" for a, c in zip(v["상품명"], v["캠페인"])], "ROAS의 세로선 = 손익분기. 빨강 = 캠페인에서 뺄 상품, 초록 = 단독 캠페인으로 나눌 상품.")
     sm = []
     if len(out):
         turn = out.groupby(["계정", "캠페인ID"]).agg(cp=("cp", "first"), ls=("광고이익", "sum"))
@@ -1211,7 +1599,8 @@ def d5_campaign(b: Bundle, ch: str) -> Result:
         sm.append(f"캠페인 예산의 절반 이상을 쓰면서 이익 나는 상품 {len(sep)}건 → 단독 분리 후보")
     act = [f"'{c}'에서 '{_n(a)}' 제외 (손실 {_man(-p)})" for a, c, p in zip(out.sort_values("광고이익")["상품명"].head(2), out.sort_values("광고이익")["캠페인"], out.sort_values("광고이익")["광고이익"])]
     act += [f"'{_n(a)}' 단독 캠페인 분리 (지금 '{c}')" for a, c in zip(sep["상품명"].head(1), sep["캠페인"])]
-    return _res("D5", "캠페인 구성 점검", fig, tbl, sm, act, cau, bars=([_short(a, 18) for a in v["상품명"]], list(v["광고이익"]), C_BAD),
+    return _res("D5", "캠페인 구성 점검", None, tbl, sm, act, cau, bars=([_short(a, 18) for a in v["상품명"]], list(v["광고이익"]), C_BAD), panels=pan,
+                fmt={"캠페인 내 비중": "p0", "ROAS": "r0", "손익분기 ROAS": "r0"}, pdf=["판정", "캠페인", "상품명", "광고비", "ROAS", "광고 이익", "빼면 캠페인 이익"],
                 marks={k: {"캠페인": "빼기"} for k in out["key"]})
 
 
@@ -1235,7 +1624,7 @@ def run_all(b: Bundle, ch: str = "전체", p1: Result | None = None) -> tuple[di
         try:
             p1 = roles(b, ch)
         except Exception as e:
-            p1 = _fail("P1", portfolio.QUESTION, f"계산 중 오류: {e}")
+            p1 = _err("P1", e)
     for k in keys_of(b):
         try:
             if k == "S1":
@@ -1250,7 +1639,10 @@ def run_all(b: Bundle, ch: str = "전체", p1: Result | None = None) -> tuple[di
             else:
                 out[k] = RUN[k](b, ch)
         except Exception as e:
-            out[k] = _fail(k, QUESTIONS[k], f"계산 중 오류: {type(e).__name__}: {e}")
+            out[k] = _err(k, e)
+    if "S1" in out and getattr(p1, "error", False):
+        out["S1"] = _fail("S1", QUESTIONS["S1"], p1.summary[0])
+        out["S1"].error = True
     return out, p1
 
 
@@ -1261,6 +1653,8 @@ def board(b: Bundle, res: dict[str, Result], p1: Result | None) -> tuple[pd.Data
     if miss:
         return pd.DataFrame(), f"'{', '.join(miss)}' 파일을 같이 올리면 상품별 할 일을 한 표로 합쳐 드립니다."
     if p1 is None or not p1.ok or not res["S1"].ok:
+        if getattr(p1, "error", False) or getattr(res["S1"], "error", False):
+            return pd.DataFrame(), "역할 판정에서 프로그램 오류가 나 상품별 할 일을 합치지 못했습니다. " + res["S1"].summary[0]
         return pd.DataFrame(), "판매 자료가 모자라 상품별 할 일을 합치지 않았습니다. " + res["S1"].summary[0]
     ok = coverage(b, "전체", "sale", -min(3, b.n - 1))[0]
     mk: dict[str, dict] = {}
@@ -1312,4 +1706,4 @@ def board(b: Bundle, res: dict[str, Result], p1: Result | None) -> tuple[pd.Data
 def slim_facts(res: dict[str, Result]) -> dict:
     """AI에 보낼 사실: 질문별 요약과 상위 4줄만 (원본 행·ID는 보내지 않음)."""
     return {k: {"질문": r.question, "요약": r.summary, "할일": r.actions, "주의": r.caution,
-                "상위": r.table.drop(columns=[c for c in ("ID", "설명") if c in r.table]).head(4).to_dict("records")} for k, r in res.items() if r.ok and len(r.table)}
+                "상위": shown(r.table[r.pdf] if getattr(r, "pdf", None) else r.table.drop(columns=[c for c in ("ID", "설명") if c in r.table]), getattr(r, "fmt", None)).head(4).to_dict("records")} for k, r in res.items() if r.ok and len(r.table)}

@@ -283,3 +283,80 @@ def test_real_files():
         for ch in P.channels(b):
             for r in P.run_all(b, ch)[0].values():
                 assert "오류" not in r.summary[0], (b.key, ch, r.key, r.summary)
+
+
+# ---------- 유입 · 장바구니 · 결제 ----------
+def _one(kind, tw):
+    return P.load_part(make(kind, tweak=tw), kind)
+
+
+def test_stage_table_shows_every_step(full):
+    r = full[1]["T1"]
+    for c in ("조회(최근 2주)", "장바구니 담은 수", "장바구니율", "담은 뒤 결제율", "주문", "구매 전환율", "비교 기준"):
+        assert c in r.table and pd.api.types.is_numeric_dtype(r.table[c]) == (c != "비교 기준"), c
+    assert [c["t"][:1] for c in r.panels.cols][:3] == ["①", "②", "③"]
+    q = r.table.set_index("상품명").loc["안트 상품2"]
+    assert q["장바구니율"] == pytest.approx(.1) and q["담은 뒤 결제율"] == pytest.approx(.2)
+    assert len(r.weekly[r.weekly["상품명"] == "안트 상품2"]) == 4
+
+
+def test_rocket_has_no_cart():
+    """로켓배송은 장바구니 자료가 없다: 0%로 보이지 않고, 단계도 '전환'으로만 판정한다."""
+    def tw(s):
+        d = s["T_상품주차"]
+        d["채널"], d["장바구니"], d["장바구니기준방문자"] = "로켓배송", 0, 0
+        s["자료상태"]["채널"] = "로켓배송"
+    r = P.run_all(_one("트래픽 분석", tw))[0]["T1"]
+    assert "장바구니율" not in r.table and "로켓배송" in r.caution
+    assert not {"장바구니", "결제"} & set(r.table["막힌 단계"])
+
+
+def test_pay_rate_ignores_channels_without_cart():
+    """로켓 주문이 그로스 장바구니의 결제율을 부풀리지 않는다."""
+    def tw(s):
+        d = s["T_상품주차"]
+        k = d[d["상품명"] == "안트 상품2"].copy()
+        k["채널"], k["장바구니"], k["장바구니기준방문자"], k["주문"] = "로켓배송", 0, 0, 500
+        s["T_상품주차"] = pd.concat([d, k])
+        s["자료상태"] = pd.concat([s["자료상태"], s["자료상태"].assign(채널="로켓배송")])
+    t = P.run_all(_one("트래픽 분석", tw))[0]["T1"].stage.set_index("상품명")
+    assert t.loc["안트 상품2", "pay"] == pytest.approx(.2)
+
+
+def test_bench_uses_similar_price():
+    x = pd.DataFrame([{"acct": "안트", "조회": 1000, "cvr": c, "cart": .1, "pay": .5, "aov": a} for a, c in [(10000, .08)] * 6 + [(100000, .02)] * 6 + [(400000, .01)]])
+    y = P._bench(x)
+    assert y.loc[0, "cvr_m"] == pytest.approx(.08) and y.loc[7, "cvr_m"] == pytest.approx(.02)
+    assert y.loc[12, "cvr_m"] == pytest.approx(.02) and "가장 가까운" in y.loc[12, "ref"]
+
+
+# ---------- 광고 이익 쏠림 ----------
+def test_unlinked_cost_is_not_a_loss():
+    """전환매출은 있는데 원가를 모르는 상품을 손해로 부르지 않는다. 공헌이익률을 알면 다시 계산한다."""
+    def tw(s):
+        a, b_, c = _ad(1, 100000, -80000, 600, "CPC 과다"), _ad(2, 100000, -60000, 700, "전환율 낮음"), _ad(3, 100000, -50000, 100, "전환율 낮음")
+        for q in (a, b_):
+            q[HA.index("손익미확인광고비")] = 5000
+        a[HA.index("공헌이익률(%)")] = a[HA.index("손익분기ROAS(%)")] = None
+        s["A_상품"] = pd.DataFrame([a, b_, c], columns=HA)
+    r = P.run_all(_one("광고 점검", tw))[0]
+    assert r["D1"].table["상품명"].tolist() == ["안트 상품3"]
+    assert r["D1"].extra[1]["상품명"].tolist() == ["안트 상품1"]
+    m = {k: v["광고원인"] for k, v in r["D1"].marks.items()}
+    assert sorted(m.values()) == sorted(["원가·매출 없음", "정상", "전환율 낮음"])
+    assert "안트 상품1" not in r["D2"].table.get("상품명", pd.Series(dtype=str)).tolist()
+
+
+def test_formats():
+    f = P.fmt_value
+    assert (f(.1234, "p1"), f(480, "r0"), f(-.2, "s0"), f(None), f(1234.4), f(-.2)) == ("12.3%", "480%", "-20%", "-", "1,234", "0")
+
+
+def test_excel_keeps_numbers(full):
+    import openpyxl
+    b, res, _ = full
+    wb = openpyxl.load_workbook(io.BytesIO(export_excel.build(list(res.values()), b.sheets["자료상태"], {}, dict(format="x", files=["a"], rows=1, filter=""))))
+    ws = next(w for w in wb if w.title.startswith("T1"))
+    h = [c.value for c in ws[1]]
+    c = ws.cell(2, h.index("장바구니율") + 1)
+    assert isinstance(c.value, (int, float)) and c.number_format == "0.0%"

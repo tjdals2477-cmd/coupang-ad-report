@@ -59,7 +59,15 @@ def with_ids(df: pd.DataFrame, res) -> tuple[pd.DataFrame, int]:
     return d, 3
 
 
-def _write(ws, df: pd.DataFrame, r0: int = 1) -> int:
+XL_FMT = {"p0": "0%", "p1": "0.0%", "p2": "0.00%", "r0": '#,##0"%"', "r1": '#,##0.0"%"', "r2": '0.00"%"', "s0": "+0%;-0%;0%", "pp": '+0.0"%p";-0.0"%p";0.0"%p"', "x1": '0.0"배"', "d2": "#,##0.00"}
+HL = PatternFill("solid", fgColor="FBE3DC")
+
+
+def _write(ws, df: pd.DataFrame, r0: int = 1, fmt: dict | None = None, hl: dict | None = None) -> int:
+    """fmt = {열: 서식} (parts.fmt_value와 같은 이름), hl = {열: 강조할 행 번호}"""
+    fmt = fmt or {}
+    hot = {(i, c) for c, ix in (hl or {}).items() for i in ix}
+    kinds = [fmt.get(c) for c in df.columns]
     is_id = [bool(ID_COL.search(str(c))) and "증감" not in str(c) for c in df.columns]
     for j, c in enumerate(df.columns, 1):
         cell = ws.cell(r0, j, str(c))
@@ -78,7 +86,13 @@ def _write(ws, df: pd.DataFrame, r0: int = 1) -> int:
                 continue
             cell = ws.cell(i, j, v)
             cell.border = BORDER
-            if isinstance(v, float) and PCT_HINT.search(str(df.columns[j - 1])) and abs(v) <= 1.5:
+            if (i - r0 - 1, df.columns[j - 1]) in hot:
+                cell.fill = HL
+            if kinds[j - 1] in XL_FMT and isinstance(v, (int, float)):
+                cell.number_format = XL_FMT[kinds[j - 1]]
+            elif fmt and isinstance(v, (int, float)):      # 서식을 정한 표에서 나머지 숫자는 원·개수
+                cell.number_format = "#,##0"
+            elif isinstance(v, float) and PCT_HINT.search(str(df.columns[j - 1])) and abs(v) <= 1.5:
                 cell.number_format = "0.0%"
             elif isinstance(v, (int, float)):
                 cell.number_format = "#,##0" if float(v).is_integer() or abs(v) >= 100 else "#,##0.00"
@@ -118,8 +132,10 @@ def build(results, data: pd.DataFrame, interp: dict, meta: dict) -> bytes:
         for name, df in res.sheets.items():
             w = wb.create_sheet(_sheet_name(name, used))
             df, added = with_ids(df.reset_index(drop=True), res)
-            _write(w, df)
-            w.freeze_panes = "B2"
+            same = df is res.table or list(df.columns) == list(res.table.columns)
+            _write(w, df, fmt=getattr(res, "fmt", None) if same else None, hl=getattr(res, "hl", None) if same else None)
+            nm = list(df.columns).index("상품명") + 2 if same and getattr(res, "fmt", None) and "상품명" in df.columns else 2
+            w.freeze_panes = f"{get_column_letter(nm)}2"
             if res.key == "R1" and name.startswith("TOP"):
                 ch = BarChart()
                 ch.type, ch.title, ch.legend = "bar", res.title, None

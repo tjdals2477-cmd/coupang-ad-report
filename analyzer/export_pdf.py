@@ -87,7 +87,36 @@ def _signed_barh(labels, values) -> bytes:
     return _png(fig)
 
 
+def _panels(p) -> bytes:
+    """상품 × 지표 막대 (화면과 같은 자료)."""
+    from .parts import panel_range
+    n, m = min(len(p.labels), 12), len(p.cols)
+    fig, axes = plt.subplots(1, m, figsize=(9.6, 0.42 * n + 0.9), sharey=True, squeeze=False)
+    y = np.arange(n)
+    for ax, c in zip(axes[0], p.cols):
+        c = dict(c, v=c["v"][:n], r=(c["r"] or [np.nan] * n)[:n])
+        lo, hi = panel_range(c)
+        v, ref = c["v"], c["r"]
+        ax.barh(y, np.nan_to_num(v), color=c["c"][:n], height=0.62)
+        for i, (a, b, t) in enumerate(zip(v, ref, c["x"])):
+            if b == b:
+                ax.plot([b, b], [i - 0.38, i + 0.38], color="#1E3A52", lw=1.6)
+            ax.text(max([0.0] + [z for z in (a, b) if z == z]) + (hi - lo) * 0.02, i, t, va="center", fontsize=7)
+        ax.set_xlim(lo, hi)
+        ax.set_title(c["t"], fontsize=8, loc="left", color="#1E3A52")
+        ax.set_xticks([])
+        ax.grid(False)
+        ax.spines["bottom"].set_visible(False)
+        ax.tick_params(axis="y", length=0)
+    axes[0][0].set_yticks(y, [str(t).replace("\u200b", "") for t in p.labels[:n]], fontsize=8)
+    axes[0][0].invert_yaxis()
+    fig.tight_layout(w_pad=0.6)
+    return _png(fig)
+
+
 def _chart(r) -> bytes | None:
+    if getattr(r, "panels", None) is not None:
+        return _panels(r.panels)
     if getattr(r, "bars", None):
         return _signed_barh(r.bars[0], r.bars[1])
     t = r.table
@@ -414,6 +443,8 @@ def build(results, interp: dict, meta: dict) -> bytes:
         _box(pdf, "AI 해석" if t else "해석", t.get("summary", r.summary), SKY_BG, INK)
         _box(pdf, "할 일", t.get("actions", r.actions), MINT_BG, MINT_INK)
         cau = t.get("caution", r.caution)
+        if getattr(r, "panels", None) is not None and r.panels.legend:
+            cau = f"{cau} 차트 읽는 법: {r.panels.legend}".strip()
         if cau:
             pdf.set_font("ko", size=8.5)
             pdf.set_text_color(*SUB)
@@ -440,13 +471,16 @@ def build(results, interp: dict, meta: dict) -> bytes:
                     table.row([str(row[c]).replace(chr(0x2212), "-") for c in cols])
             continue
         fixed = getattr(r, "bars", None) is not None      # 고정 질문 표: 글이 길어 숫자 칸이 좁아지지 않게
-        tab = r.table.head(10 if fixed else 12)
-        cols = list(tab.columns)[:7]
+        tab = r.table.head(8 if fixed else 12)
+        if getattr(r, "pdf", None):
+            from .parts import shown
+            tab = shown(tab[[c for c in r.pdf if c in tab.columns]], r.fmt)
+        cols = list(tab.columns)[:8 if getattr(r, "pdf", None) else 7]
         if len(tab) and cols:
             cells = [[_cell(row[c], str(c)) for c in cols] for _, row in tab.iterrows()]
             wl = lambda s: sum(1.7 if ord(ch) > 0x1100 else 1 for ch in s)  # noqa: E731 한글은 더 넓게
             widths = [min(max([wl(str(c))] + [wl(x[i]) for x in cells]), 24 if fixed else 40) + (4 if fixed else 2) for i, c in enumerate(cols)]
-            text_cols = [all(not ch.isdigit() for ch in x[i][:2]) for i in range(len(cols)) for x in cells[:1]]
+            text_cols = [c in ("할 일", "확인할 것", "상품명", "캠페인", "키워드", "조치") or (len(cells[0][i]) > 1 and all(not ch.isdigit() for ch in cells[0][i][:2])) for i, c in enumerate(cols)]
             pdf.set_font("ko", size=7.5)
             pdf.set_text_color(*INK)
             with pdf.table(col_widths=widths, text_align=["LEFT" if tc else "RIGHT" for tc in text_cols],

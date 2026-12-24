@@ -6,15 +6,35 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
+import threading
 from pathlib import Path
 
 import pandas as pd
 import streamlit as st
 
-from analyzer.recipes import _man
-from analyzer import ad_deep, ai, combine, export_excel, export_pdf, formats, link, loader, mart, parts, portfolio, profiler, recipes, weekly
 
-APP_VERSION = "0.5.0"
+def _reload_if_updated() -> None:
+    """웹 앱은 새 코드가 올라와도 이미 읽어 둔 분석 모듈을 계속 쓴다. 그러면 새 파일과 옛 파일이 섞여 오류가 나므로,
+    파일이 바뀌었으면 분석 모듈을 통째로 다시 읽고 옛 계산 결과도 비운다."""
+    stamp = tuple(sorted((p.name, p.stat().st_mtime_ns) for p in (Path(__file__).resolve().parent.parent / "analyzer").glob("*.py")))
+    with sys.__dict__.setdefault("_aa_lock", threading.Lock()):
+        old = getattr(sys, "_aa_stamp", None)
+        if old == stamp:
+            return
+        if old is not None:
+            for k in [k for k in sys.modules if k == "analyzer" or k.startswith("analyzer.")]:
+                del sys.modules[k]
+            st.cache_data.clear()
+        sys._aa_stamp = stamp
+
+
+_reload_if_updated()
+
+from analyzer.recipes import _man  # noqa: E402
+from analyzer import ad_deep, ai, combine, export_excel, export_pdf, formats, link, loader, mart, parts, portfolio, profiler, recipes, weekly  # noqa: E402
+
+APP_VERSION = "0.6.0"
 st.markdown("""<style>
 .card{background:#fff;border:1px solid #D3E8F7;border-radius:20px;padding:14px 18px;margin:4px 0;
       box-shadow:0 2px 12px rgba(46,143,216,.07);height:118px;display:flex;flex-direction:column;justify-content:center;overflow:hidden}
@@ -639,6 +659,62 @@ def questions_excel(sig: tuple, ch: str, _results, _data, _interp, meta: dict) -
     return export_excel.build(_results, _data, _interp, meta)
 
 
+WIDE = {"할 일", "다음 주 할 일", "근거", "설명", "확인할 것", "방문자 추세", "전환율 추세", "ID"}
+
+
+def show_table(t: pd.DataFrame, fmt: dict | None = None, hl: dict | None = None, key: str | None = None) -> None:
+    """숫자는 숫자로 두고 보이는 모양만 꾸민다 → 열 제목을 누르면 크기순으로 정렬된다. hl = {열: 강조할 행 번호}"""
+    fmt, t = fmt or {}, t.reset_index(drop=True)
+    num = [c for c in t.columns if c in fmt or pd.api.types.is_numeric_dtype(t[c])]
+    s = t.style.format({c: (lambda v, k=fmt.get(c, ""): parts.fmt_value(v, k)) for c in num})
+    for c, ix in (hl or {}).items():
+        if c in t.columns and ix:
+            s = s.map(lambda _: "background-color:#FBE3DC;color:#8a2d2d;font-weight:700", subset=pd.IndexSlice[list(ix), [c]])
+    cfg = {c: st.column_config.Column(width="large") for c in t.columns if c in WIDE}
+    if "상품명" in t.columns and len(t.columns) > 8:
+        cfg["상품명"] = st.column_config.Column(width="medium", pinned=True)
+    st.dataframe(s, hide_index=True, use_container_width=True, column_config=cfg, key=key)
+
+
+def _chart(fig, key: str) -> None:
+    st.plotly_chart(fig, use_container_width=True, config={"displaylogo": False}, key=key)
+
+
+@st.fragment
+def stage_view(r, key: str) -> None:
+    """T1 전용: 볼 상품을 고르고, 상품 하나의 유입 → 장바구니 → 결제를 주차별로 본다."""
+    x, (now, was) = r.stage, r.span
+    modes = parts.t1_modes(x)
+    m = st.segmented_control("볼 상품", modes, default=modes[0], key=f"aa_t1_mode_{key}") or modes[0]
+    v = parts.t1_rows(x, m)
+    p = parts.t1_panels(v, now, was)
+    _chart(parts.panels_fig(p), f"aa_t1_fig_{key}")
+    st.markdown(f'<div class="cau">{p.legend}</div>', unsafe_allow_html=True)
+    st.markdown("**상품 하나 자세히 보기**")
+    order = [*v.index, *[k for k in x.sort_values("조회", ascending=False).index if k not in set(v.index)]]
+    k = st.selectbox("상품", order, key=f"aa_t1_item_{key}_{m}", label_visibility="collapsed",
+                     format_func=lambda i: f"{x.at[i, '상품명']} · {x.at[i, 'acct']}" + ("" if x.at[i, "s"] == "막힘 없음" else f" · {x.at[i, 's']} 막힘"))
+    q, w = x.loc[k], r.weekly[r.weekly["key"] == k]
+    left, right = st.columns(2)
+    with left:
+        _chart(parts.item_fig(w), f"aa_t1_one_{key}")
+        if w["추정"].any():
+            st.caption("빗금 = 월 단위 인사이트를 날짜로 나눈 추정 주")
+    with right:
+        st.dataframe(parts.item_steps(q, now, was), hide_index=True, use_container_width=True, key=f"aa_t1_steps_{key}")
+        st.caption(f"장바구니율 = 담은 수 ÷ 방문자 · 결제율 = 주문 ÷ 담은 수 · 전환율 = 주문 ÷ 조회 · 비교 상품 = {q['ref']}의 중앙값")
+        st.markdown(f'<div class="act"><b>{"막힌 단계: " + q["s"] if q["s"] != "막힘 없음" else "막힌 단계 없음"}</b><div>· {q["why"]}</div>' + (f'<div>· {q["fix"]}</div>' if q["fix"] else "") + "</div>", unsafe_allow_html=True)
+
+
+@st.fragment
+def pick_view(r, key: str) -> None:
+    """S4 전용: 상품 하나의 이익 변화 원인."""
+    title, items = r.pick
+    k = st.selectbox(title, list(items), key=f"aa_pick_{key}")
+    q = items[k]
+    _chart(parts.waterfall(q["was"], q["now"], q["a"], q["e"], q["z"]), f"aa_pick_fig_{key}")
+
+
 def _sig(b: parts.Bundle) -> tuple:
     return (*b.key, tuple(sorted(b.made.items())), tuple(b.files))
 
@@ -657,39 +733,54 @@ def render_board(bd: pd.DataFrame, why: str) -> None:
         cards["근거"] = "막힌 단계 " + cards["막힌 단계"] + " · 광고 " + cards["광고 판정"] + " · 4주 이익 " + cards["4주 광고 후 이익"].map(_man)
         st.markdown(_action_cards(cards), unsafe_allow_html=True)
         with st.expander(f"전체 표 ({len(v)}개)", expanded=False):
-            st.dataframe(_fmt_table(v), hide_index=True, use_container_width=True)
+            show_table(v)
         st.caption("상품마다 가장 먼저 할 일 하나만 골랐습니다. 효과는 추정치이고, 주 1,000원보다 작은 일은 뺐습니다.")
 
 
-def render_question(r, interp: dict) -> None:
+def render_question(r, interp: dict, key: str = "") -> None:
     with st.container(border=True):
         st.subheader(f"{r.key} · {r.question}")
         if not r.ok:
-            st.warning(r.summary[0])
+            (st.error if getattr(r, "error", False) else st.warning)(r.summary[0])
             return
         x = interp.get(r.key + r.question, {})
         lines = "".join(f"<div>· {y}</div>" for y in x.get("summary", r.summary) if y)
         box = f'<div class="sum"><b>{"AI 설명" if x else "결론"}</b>{lines}</div>'
         acts = x.get("actions", r.actions)
-        if acts:
-            box += '<div class="act"><b>다음 주 할 일</b>' + "".join(f"<div>· {y}</div>" for y in acts) + "</div>"
-        if r.caution:
-            box += f'<div class="cau">주의: {r.caution}</div>'
-        if r.fig is None:
-            st.markdown(box, unsafe_allow_html=True)
+        act = '<div class="act" style="margin-top:0"><b>다음 주 할 일</b>' + "".join(f"<div>· {y}</div>" for y in acts) + "</div>" if acts else ""
+        cau = f'<div class="cau">주의: {r.caution}</div>' if r.caution else ""
+        pan = getattr(r, "panels", None)
+        if pan is not None:          # 지표를 나란히 놓은 차트는 폭을 다 쓴다: 결론 → 차트 → 근거 표
+            if act:
+                left, right = st.columns(2)
+                left.markdown(box, unsafe_allow_html=True)
+                right.markdown(act, unsafe_allow_html=True)
+            else:
+                st.markdown(box, unsafe_allow_html=True)
+            if getattr(r, "stage", None) is not None:
+                stage_view(r, key)
+            else:
+                _chart(r.fig, f"aa_q_fig_{r.key}")
+                st.markdown(f'<div class="cau">{pan.legend}</div>', unsafe_allow_html=True)
+            st.markdown(cau, unsafe_allow_html=True)
+        elif r.fig is None:
+            st.markdown(box + act + cau, unsafe_allow_html=True)
         else:
             left, right = st.columns([3, 2])
             with left:
-                st.plotly_chart(r.fig, use_container_width=True, config={"displaylogo": False}, key=f"aa_q_fig_{r.key}")
+                _chart(r.fig, f"aa_q_fig_{r.key}")
             with right:
-                st.markdown(box, unsafe_allow_html=True)
+                st.markdown(box + act.replace(' style="margin-top:0"', "") + cau, unsafe_allow_html=True)
+            if getattr(r, "pick", None):
+                pick_view(r, key)
         if len(r.table):
-            with st.expander(f"근거 표 ({len(r.table)}개)", expanded=False):
-                st.dataframe(_fmt_table(r.table), hide_index=True, use_container_width=True)
+            with st.expander(f"근거 표 ({len(r.table)}개 상품·항목 · {len(r.table.columns)}개 지표)", expanded=False):
+                st.caption("열 제목을 누르면 크기순으로 정렬됩니다.")
+                show_table(r.table, getattr(r, "fmt", None), getattr(r, "hl", None))
         extra = getattr(r, "extra", None)
         if extra:
             with st.expander(f"{extra[0]} ({len(extra[1])}개)", expanded=False):
-                st.dataframe(_fmt_table(extra[1]), hide_index=True, use_container_width=True)
+                show_table(extra[1])
 
 
 def render_questions(bundles: list, use_ai: bool, p1_of: dict | None = None) -> None:
@@ -734,7 +825,7 @@ def render_questions(bundles: list, use_ai: bool, p1_of: dict | None = None) -> 
                     st.markdown(f'<div class="head">{t["headline"]}</div>', unsafe_allow_html=True)
                     interp.update({r.key + r.question: t["sections"][r.key] for r in rs if r.key in t["sections"]})
             for r in rs:
-                render_question(r, interp)
+                render_question(r, interp, f"{b.account}_{b.start}_{b.n}_{ch}")
 
     st.header("내보내기")
     out = list(res.values())
